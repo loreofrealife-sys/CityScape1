@@ -1,0 +1,14 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1045 &1
+EditorBuildSettings:
+  m_ObjectHideFlags: 0
+  serializedVersion: 2
+  m_Scenes:
+  - enabled: 1
+    path: Assets/Cityscape/Scenes/MainMenu.unity
+    guid: 23612f400f11b6649ab6c939d31e98ad
+  - enabled: 1
+    path: Assets/Cityscape/Scenes/Terrain.unity
+    guid: 7b3ed68e6baf82148b8a0e379318537a
+  m_configObjects: {}

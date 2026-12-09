@@ -1,0 +1,2383 @@
+﻿PROGRESS NOTES
+Done: terrain, menu, camera
+In progress: roads (grid, straight, curved)
+Next: roundabouts, intersections
+Bugs: none yet
+
+===== FILE: Assets\Cityscape\Editor\CityscapeMenuSetup.cs =====
+
+using System.Collections.Generic;
+using System.IO;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+
+// Creates the MainMenu scene (if it is missing) and puts MainMenu + Terrain into the Build Settings,
+// so the Play button and "Main menu" can load them. It never touches your Terrain scene.
+//
+// By default, pressing Play in the editor starts at the main menu. Turn that off with the menu
+// item Cityscape > Play Starts At Main Menu.
+[InitializeOnLoad]
+public static class CityscapeMenuSetup
+{
+    const string MenuScene = "Assets/Cityscape/Scenes/MainMenu.unity";
+    const string GameScene = "Assets/Cityscape/Scenes/Terrain.unity";
+    const string StartKey = "Cityscape.StartAtMenu";
+    const string StartItem = "Cityscape/Play Starts At Main Menu";
+
+    static CityscapeMenuSetup()
+    {
+        EditorApplication.delayCall += () =>
+        {
+            if (EditorApplication.isPlayingOrWillChangePlaymode)
+                return;
+            Ensure();
+        };
+    }
+
+    public static void Ensure()
+    {
+        if (!File.Exists(MenuScene))
+            CreateMenuScene();
+        UpdateBuildSettings();
+        ApplyStartScene();
+    }
+
+    static void CreateMenuScene()
+    {
+        Directory.CreateDirectory("Assets/Cityscape/Scenes");
+
+        // Unity cannot add a scene "additively" while an untitled, unsaved scene is open.
+        // An untouched untitled scene is safe to replace; one with changes is left alone.
+        bool untitledOpen = false;
+        for (int i = 0; i < EditorSceneManager.sceneCount; i++)
+        {
+            var open = EditorSceneManager.GetSceneAt(i);
+            if (string.IsNullOrEmpty(open.path))
+            {
+                untitledOpen = true;
+                if (open.isDirty)
+                {
+                    Debug.LogWarning("Cityscape: save your open scene, then use the menu Cityscape > Create Main Menu Scene.");
+                    return;
+                }
+            }
+        }
+
+        try
+        {
+            var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene,
+                untitledOpen ? NewSceneMode.Single : NewSceneMode.Additive);
+
+            var go = new GameObject("Main Camera");
+            go.tag = "MainCamera";
+            var cam = go.AddComponent<Camera>();
+            cam.clearFlags = CameraClearFlags.SolidColor;
+            cam.backgroundColor = new Color(0.06f, 0.09f, 0.14f);
+            go.AddComponent<AudioListener>();
+
+            var menu = new GameObject("Main Menu");
+            menu.AddComponent<MainMenu>();
+
+            EditorSceneManager.SaveScene(scene, MenuScene);
+            AssetDatabase.Refresh();
+
+            if (untitledOpen)
+            {
+                // The menu scene replaced the empty one; go back to the terrain if it exists.
+                if (File.Exists(GameScene))
+                    EditorSceneManager.OpenScene(GameScene, OpenSceneMode.Single);
+            }
+            else
+            {
+                EditorSceneManager.CloseScene(scene, true);
+            }
+        }
+        catch (System.Exception e)
+        {
+            Debug.LogWarning("Cityscape: could not create the main menu scene: " + e.Message);
+        }
+    }
+
+    [MenuItem("Cityscape/Create Main Menu Scene")]
+    static void CreateFromMenu() { Ensure(); }
+
+    public static void UpdateBuildSettings()
+    {
+        var wanted = new List<string>();
+        if (File.Exists(MenuScene)) wanted.Add(MenuScene);
+        if (File.Exists(GameScene)) wanted.Add(GameScene);
+
+        var scenes = new List<EditorBuildSettingsScene>();
+        foreach (string path in wanted)
+            scenes.Add(new EditorBuildSettingsScene(path, true));
+        foreach (var s in EditorBuildSettings.scenes)
+            if (!wanted.Contains(s.path) && File.Exists(s.path))
+                scenes.Add(s);
+
+        bool same = scenes.Count == EditorBuildSettings.scenes.Length;
+        for (int i = 0; same && i < scenes.Count; i++)
+            same = scenes[i].path == EditorBuildSettings.scenes[i].path && scenes[i].enabled == EditorBuildSettings.scenes[i].enabled;
+        if (!same)
+            EditorBuildSettings.scenes = scenes.ToArray();
+    }
+
+    static void ApplyStartScene()
+    {
+        bool on = EditorPrefs.GetBool(StartKey, true);
+        EditorSceneManager.playModeStartScene = on && File.Exists(MenuScene)
+            ? AssetDatabase.LoadAssetAtPath<SceneAsset>(MenuScene)
+            : null;
+    }
+
+    [MenuItem(StartItem)]
+    static void ToggleStart()
+    {
+        EditorPrefs.SetBool(StartKey, !EditorPrefs.GetBool(StartKey, true));
+        ApplyStartScene();
+    }
+
+    [MenuItem(StartItem, true)]
+    static bool ToggleStartValidate()
+    {
+        Menu.SetChecked(StartItem, EditorPrefs.GetBool(StartKey, true));
+        return true;
+    }
+}
+
+===== FILE: Assets\Cityscape\Editor\CityscapeTerrainGenerator.cs =====
+
+using System.Collections.Generic;
+using System.IO;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+// Builds the starter world the first time the project opens.
+//
+// THE PLAYABLE MAP: 14 km x 14 km in the middle. It copies the character of the Colorado
+// Front Range, where the Rocky Mountains meet the Great Plains: plains in the east, foothills
+// with hogback ridges, then high ridged mountains in the west. Two rivers run out of the
+// mountains and end in a big lake in the south-east corner. The lake is inspired by Lake Ohrid:
+// long, deep, with a mountain range on its far shore. A quarter of it is inside the map.
+//
+// THE WORLD AROUND IT: 24 more tiles of land (about 35 km from the centre in every direction):
+// open sea to the north, mountains to the west, lower mountains to the east and south.
+// Fog hides the far edge, so the world looks endless. The camera cannot leave the playable map.
+//
+// Menu: Cityscape > Regenerate Starter Terrain (this REPLACES the saved scene).
+public static class CityscapeTerrainGenerator
+{
+    const string Root = "Assets/Cityscape";
+    const string ScenePath = Root + "/Scenes/Terrain.unity";
+    const string TerrainDir = Root + "/Terrain";
+    const string TextureDir = Root + "/Textures";
+
+    // The playable map is 14 km wide. Tiles around it use the same size, in a 5 x 5 grid.
+    const float Size = 14000f;
+    const int Grid = 2; // tiles run from -2 to +2 in each direction; (0,0) is the playable map
+
+    // Height samples per tile. The playable map is fine, the outside gets coarser with distance.
+    // If generating is too slow, change 4097 to 2049.
+    const int PlayableResolution = 4097;
+    const int Ring1Resolution = 1025;
+    const int Ring2Resolution = 513;
+
+    // Heights are stored with an offset so the sea floor can go below zero.
+    // World height 0 is sea level.
+    const float Floor = 150f;
+    const float MaxHeight = 1400f;
+
+    const float LakeLevel = 34f;
+    const float LakeX = Size;      // lake centre: the south-east corner of the map
+    const float LakeZ = 0f;
+    const float LakeA = 4500f;     // half width (east-west)
+    const float LakeB = 9000f;     // half length (north-south)
+    const float LakeTilt = 12f * Mathf.Deg2Rad;
+
+    [InitializeOnLoadMethod]
+    static void AutoRun()
+    {
+        if (File.Exists(ScenePath))
+            return;
+        EditorApplication.delayCall += Generate;
+    }
+
+    [MenuItem("Cityscape/Regenerate Starter Terrain")]
+    static void Regenerate()
+    {
+        if (!EditorUtility.DisplayDialog("Regenerate terrain",
+            "This replaces the starter world and scene with a fresh one. Any sculpting you did on it is lost. Continue?",
+            "Replace", "Cancel"))
+            return;
+        Generate();
+    }
+
+    static int RingOf(int i, int j) { return Mathf.Max(Mathf.Abs(i), Mathf.Abs(j)); }
+
+    static int ResolutionOf(int ring)
+    {
+        return ring == 0 ? PlayableResolution : (ring == 1 ? Ring1Resolution : Ring2Resolution);
+    }
+
+    static int AlphaOf(int ring) { return ring == 0 ? 2048 : (ring == 1 ? 512 : 256); }
+
+    static void Generate()
+    {
+        try
+        {
+            Directory.CreateDirectory(Root + "/Scenes");
+            Directory.CreateDirectory(TerrainDir);
+            Directory.CreateDirectory(TextureDir);
+            AssetDatabase.DeleteAsset(TerrainDir + "/StarterTerrainData.asset");
+
+            var scene = EditorSceneManager.NewScene(NewSceneSetup.DefaultGameObjects, NewSceneMode.Single);
+
+            EditorUtility.DisplayProgressBar("Cityscape", "Making ground textures...", 0f);
+            var layers = BuildLayers();
+
+            var tiles = new Terrain[Grid * 2 + 1, Grid * 2 + 1];
+            var outerParent = new GameObject("Outer land");
+            Terrain playable = null;
+            int done = 0;
+            int total = (Grid * 2 + 1) * (Grid * 2 + 1);
+
+            for (int j = -Grid; j <= Grid; j++)
+            {
+                for (int i = -Grid; i <= Grid; i++)
+                {
+                    int ring = RingOf(i, j);
+                    int res = ResolutionOf(ring);
+                    string label = ring == 0 ? "the playable map" : "outer tile " + (done + 1) + " of " + total;
+                    EditorUtility.DisplayProgressBar("Cityscape", "Shaping " + label + "...", done / (float)total);
+
+                    string dataPath = TerrainDir + "/Tile_" + i + "_" + j + ".asset";
+                    AssetDatabase.DeleteAsset(dataPath);
+                    var data = new TerrainData();
+                    AssetDatabase.CreateAsset(data, dataPath);
+                    data.heightmapResolution = res;
+                    data.size = new Vector3(Size, MaxHeight, Size);
+                    data.SetHeights(0, 0, BuildHeights(i, j, res));
+
+                    data.terrainLayers = layers;
+                    data.alphamapResolution = AlphaOf(ring);
+                    data.SetAlphamaps(0, 0, BuildAlphamaps(data, i, j, AlphaOf(ring)));
+                    EditorUtility.SetDirty(data);
+
+                    var go = Terrain.CreateTerrainGameObject(data);
+                    go.name = ring == 0 ? "Terrain" : "Outer " + i + "," + j;
+                    go.transform.position = new Vector3(i * Size - Size / 2f, -Floor, j * Size - Size / 2f);
+                    var terrain = go.GetComponent<Terrain>();
+                    terrain.drawInstanced = true;
+                    terrain.basemapDistance = ring == 0 ? 3000f : 1500f;
+                    terrain.heightmapPixelError = ring == 0 ? 5f : 12f;
+                    if (ring > 0)
+                    {
+                        Object.DestroyImmediate(go.GetComponent<TerrainCollider>());
+                        go.transform.SetParent(outerParent.transform, true);
+                    }
+                    else
+                    {
+                        playable = terrain;
+                    }
+                    tiles[i + Grid, j + Grid] = terrain;
+                    done++;
+                }
+            }
+
+            // Let neighbouring tiles blend their level of detail across the seams.
+            for (int j = -Grid; j <= Grid; j++)
+            {
+                for (int i = -Grid; i <= Grid; i++)
+                {
+                    tiles[i + Grid, j + Grid].SetNeighbors(
+                        Tile(tiles, i - 1, j), Tile(tiles, i, j + 1), Tile(tiles, i + 1, j), Tile(tiles, i, j - 1));
+                }
+            }
+
+            EditorUtility.DisplayProgressBar("Cityscape", "Adding water...", 0.97f);
+            var riverMaterial = BuildWaterMaterial("RiverWater", new Color(0.12f, 0.32f, 0.45f));
+            var lakeMaterial = BuildWaterMaterial("LakeWater", new Color(0.07f, 0.26f, 0.40f));
+            var seaMaterial = BuildWaterMaterial("SeaWater", new Color(0.05f, 0.20f, 0.33f));
+
+            var waterParent = new GameObject("Water");
+            for (int r = 0; r < Rivers.Length; r++)
+                BuildRiverObject(Rivers[r], r, riverMaterial).transform.SetParent(waterParent.transform, false);
+            BuildLakeObject(lakeMaterial).transform.SetParent(waterParent.transform, false);
+
+            var sea = GameObject.CreatePrimitive(PrimitiveType.Plane);
+            sea.name = "Sea";
+            Object.DestroyImmediate(sea.GetComponent<Collider>());
+            sea.transform.position = Vector3.zero;
+            sea.transform.localScale = new Vector3(8400f, 1f, 8400f); // 84 km wide
+            sea.GetComponent<MeshRenderer>().sharedMaterial = seaMaterial;
+            sea.transform.SetParent(waterParent.transform, true);
+
+            // Fog hides the far edge of the world so it looks endless.
+            RenderSettings.fog = true;
+            RenderSettings.fogMode = FogMode.Linear;
+            RenderSettings.fogStartDistance = 12000f;
+            RenderSettings.fogEndDistance = 28000f;
+            RenderSettings.fogColor = new Color(0.72f, 0.80f, 0.88f);
+
+            var light = Object.FindFirstObjectByType<Light>();
+            if (light != null)
+                light.transform.rotation = Quaternion.Euler(42f, -35f, 0f);
+
+            var cam = Camera.main;
+            if (cam != null)
+            {
+                cam.nearClipPlane = 2f;
+                cam.farClipPlane = 60000f;
+                var city = cam.gameObject.AddComponent<CityCamera>();
+                city.terrain = playable;
+                city.mapSize = Size;
+            }
+
+            AssetDatabase.SaveAssets();
+            EditorSceneManager.SaveScene(scene, ScenePath);
+            AssetDatabase.Refresh();
+            CityscapeMenuSetup.Ensure();
+            Debug.Log("Cityscape: world created in " + ScenePath + ". Press Play to fly around.");
+        }
+        finally
+        {
+            EditorUtility.ClearProgressBar();
+        }
+    }
+
+    static Terrain Tile(Terrain[,] tiles, int i, int j)
+    {
+        if (Mathf.Abs(i) > Grid || Mathf.Abs(j) > Grid)
+            return null;
+        return tiles[i + Grid, j + Grid];
+    }
+
+    // ---------- Rivers ----------
+
+    sealed class River
+    {
+        // Near the lake the river opens up into a wide, irregular mouth (like an estuary).
+        const float FlareLength = 2600f;  // how far upstream of the lake the widening starts
+        const float FlareScale = 5.5f;    // how many times wider the river is right at the lake
+
+        readonly float baseZ;
+        readonly float[] amplitude;
+        readonly float[] frequency;
+        readonly float[] phase;
+        readonly float seed;
+        float mouthX = float.NaN;
+
+        public River(float baseZ, float[] amplitude, float[] frequency, float[] phase, float seed)
+        {
+            this.baseZ = baseZ;
+            this.amplitude = amplitude;
+            this.frequency = frequency;
+            this.phase = phase;
+            this.seed = seed;
+        }
+
+        // Where the river runs north-south at a given east-west position.
+        public float Center(float x)
+        {
+            float z = baseZ;
+            for (int i = 0; i < amplitude.Length; i++)
+                z += amplitude[i] * Mathf.Sin(x * frequency[i] + phase[i]);
+            return z;
+        }
+
+        public float Slope(float x)
+        {
+            float s = 0f;
+            for (int i = 0; i < amplitude.Length; i++)
+                s += amplitude[i] * frequency[i] * Mathf.Cos(x * frequency[i] + phase[i]);
+            return s;
+        }
+
+        // The east-west position where the river centre line first reaches the lake shore.
+        public float MouthX
+        {
+            get
+            {
+                if (float.IsNaN(mouthX))
+                {
+                    mouthX = Size + 800f;
+                    for (float x = 0f; x <= Size + 800f; x += 10f)
+                    {
+                        if (LakeR(x, Center(x)) < 1f) { mouthX = x; break; }
+                    }
+                }
+                return mouthX;
+            }
+        }
+
+        // 0 far from the lake, 1 at the lake. Eases in so the widening is gradual.
+        public float Flare(float x)
+        {
+            float t = 1f - Smooth(0f, FlareLength, MouthX - x);
+            return t * t;
+        }
+
+        // Height of the water surface. It falls steadily from the mountains down to the lake,
+        // and settles exactly on the lake level before it arrives so there is no step.
+        public float Surface(float x)
+        {
+            float raw = Mathf.Max(Baseline(x) - 30f, LakeLevel);
+            return Mathf.Lerp(raw, LakeLevel, 1f - Smooth(0f, 1500f, MouthX - x));
+        }
+
+        // Rivers start as thin streams far up in the western mountains and widen downstream.
+        // Near the lake each bank swings out by a different, noisy amount, so the mouth is
+        // lopsided with bays and points, not a neat funnel. side is -1 or +1 (which bank).
+        public float HalfWidth(float x, float side)
+        {
+            float width = Mathf.Lerp(14f, 44f, Mathf.Clamp01(x / Size)) * Smooth(-12000f, -6000f, x);
+            width = Mathf.Max(width, 3f);
+
+            float f = Flare(x);
+            float n = Fbm(x * 0.0011f + seed + side * 40f, seed * 0.7f + side * 9f, 3);
+            float lobes = Mathf.Lerp(0.55f, 1.45f, n);
+            float bankNoise = Mathf.Lerp(0.9f, 1.1f, Fbm(x * 0.004f + seed * 2f + side * 13f, 4.4f, 2));
+            return width * bankNoise * (1f + (FlareScale - 1f) * f * lobes);
+        }
+
+        public float Depth(float x)
+        {
+            return Mathf.Lerp(2.5f, 5f, Mathf.Clamp01(x / Size)) * (1f + 0.6f * Flare(x));
+        }
+
+        // -1 or +1: which bank of the river this point is on.
+        public float Side(float x, float z) { return z >= Center(x) ? 1f : -1f; }
+
+        // Distance from the river's centre line, measured sideways across the bank.
+        public float Distance(float x, float z)
+        {
+            float s = Slope(x);
+            return Mathf.Abs(z - Center(x)) / Mathf.Sqrt(1f + s * s);
+        }
+    }
+
+    // Both rivers end in the lake in the south-east.
+    static readonly River[] Rivers =
+    {
+        new River(Size * 0.40f, new[] { 600f, 200f, 60f }, new[] { 0.0005f, 0.0013f, 0.004f }, new[] { 0.8f, 2.1f, 0.3f }, 11f),
+        new River(Size * 0.18f, new[] { 450f, 150f }, new[] { 0.0006f, 0.0017f }, new[] { 3.0f, 0.4f }, 37f),
+    };
+
+    static float ApplyRivers(float ground, float x, float z)
+    {
+        if (x > Size + 800f || x < -12500f)
+            return ground;
+        float edgeFade = 1f - Smooth(Size + 300f, Size + 800f, x);
+
+        foreach (var river in Rivers)
+        {
+            float d = river.Distance(x, z);
+            if (d > 2600f)
+                continue;
+
+            float water = river.Surface(x);
+            float halfWidth = river.HalfWidth(x, river.Side(x, z));
+            float depth = river.Depth(x);
+
+            // Never let the land right beside the river sit lower than the water.
+            float keep = 1f - Smooth(600f, 1000f, d);
+            float level = Mathf.Lerp(ground, Mathf.Max(ground, water + 0.6f), keep);
+
+            // 0 on the plains, 1 deep in the mountains
+            float steep = Smooth(25f, 240f, ground - water);
+
+            float carved;
+            if (d < halfWidth)
+            {
+                // The river channel itself
+                float t = d / halfWidth;
+                carved = water - depth * (1f - t * t);
+            }
+            else
+            {
+                // The valley wall. It wobbles, changes steepness and grows spurs and gullies,
+                // so the mountain sides next to the river are never smooth straight slopes.
+                float away = d - halfWidth;
+                float wobble = (Fbm(x * 0.0009f + 17f, z * 0.0009f + 17f, 3) - 0.5f) * 500f * steep * Smooth(0f, 200f, away);
+                float lateral = Mathf.Max(away + wobble, 0f);
+                float variety = Mathf.Lerp(0.55f, 1.5f, Smooth(0.3f, 0.7f, Fbm(x * 0.0016f, z * 0.0016f, 4)));
+                float bank = Mathf.Lerp(0.035f, 0.55f, steep) * variety;
+                carved = water + bank * lateral;
+                carved += steep * 110f * Ridged(x * 0.0011f + 40f, z * 0.0011f + 40f, 5) * Smooth(40f, 400f, away);
+            }
+
+            float result = SmoothMin(level, carved, Mathf.Lerp(6f, 60f, steep));
+            ground = Mathf.Lerp(ground, result, (1f - Smooth(1800f, 2600f, d)) * edgeFade);
+        }
+        return ground;
+    }
+
+    // ---------- Lake ----------
+
+    // 1.0 exactly on the shore, smaller inside the lake, larger outside it.
+    static float LakeR(float x, float z)
+    {
+        float dx = x - LakeX;
+        float dz = z - LakeZ;
+        float c = Mathf.Cos(LakeTilt);
+        float s = Mathf.Sin(LakeTilt);
+        float ex = (dx * c + dz * s) / LakeA;
+        float ez = (-dx * s + dz * c) / LakeB;
+        float r = Mathf.Sqrt(ex * ex + ez * ez);
+        float angle = Mathf.Atan2(dz, dx);
+        // Makes the shoreline irregular instead of a perfect oval
+        float wobble = Mathf.PerlinNoise(Mathf.Cos(angle) * 1.7f + 10f, Mathf.Sin(angle) * 1.7f + 10f) - 0.5f;
+        return r / (1f + 0.5f * wobble);
+    }
+
+    // ---------- Shape ----------
+
+    static float[,] BuildHeights(int i, int j, int res)
+    {
+        var heights = new float[res, res];
+        float x0 = i * Size;
+        float z0 = j * Size;
+        for (int iz = 0; iz < res; iz++)
+        {
+            float z = z0 + iz / (float)(res - 1) * Size;
+            for (int ix = 0; ix < res; ix++)
+            {
+                float x = x0 + ix / (float)(res - 1) * Size;
+                heights[iz, ix] = Mathf.Clamp01((Elevation(x, z) + Floor) / MaxHeight);
+            }
+        }
+
+        // Tiles next to a coarser tile copy its edge, so there are no cracks between them.
+        MatchEdge(heights, res, i, j, -1, 0);
+        MatchEdge(heights, res, i, j, 1, 0);
+        MatchEdge(heights, res, i, j, 0, -1);
+        MatchEdge(heights, res, i, j, 0, 1);
+        return heights;
+    }
+
+    static void MatchEdge(float[,] h, int res, int i, int j, int di, int dj)
+    {
+        int ni = i + di;
+        int nj = j + dj;
+        if (Mathf.Abs(ni) > Grid || Mathf.Abs(nj) > Grid)
+            return;
+        int neighbourRing = RingOf(ni, nj);
+        if (neighbourRing <= RingOf(i, j))
+            return;
+
+        int step = (res - 1) / (ResolutionOf(neighbourRing) - 1);
+        for (int k = 0; k < res; k++)
+        {
+            int k0 = (k / step) * step;
+            int k1 = Mathf.Min(k0 + step, res - 1);
+            float t = k1 == k0 ? 0f : (k - k0) / (float)step;
+            if (di != 0)
+            {
+                int col = di < 0 ? 0 : res - 1;
+                h[k, col] = Mathf.Lerp(h[k0, col], h[k1, col], t);
+            }
+            else
+            {
+                int row = dj < 0 ? 0 : res - 1;
+                h[row, k] = Mathf.Lerp(h[row, k0], h[row, k1], t);
+            }
+        }
+    }
+
+    // The plains slope gently up toward the mountains in the west.
+    static float Baseline(float x)
+    {
+        float u = Mathf.Clamp(x / Size, -1f, 1f);
+        return 50f + 90f * Mathf.Pow(1f - u, 1.5f);
+    }
+
+    // Height in metres above sea level at a point. x and z are measured from the south-west
+    // corner of the playable map, and can be negative or larger than Size out in the world.
+    static float Elevation(float x, float z)
+    {
+        float ground = Baseline(x);
+
+        // Where the plains end and the mountains start (the "front"), wavy from north to south.
+        float frontNoise = Fbm(77f, z * 0.00025f, 3) - 0.5f;
+        float frontX = Size * 0.30f + frontNoise * 2200f;
+        float d = frontX - x; // metres into the mountains; negative out on the plains
+
+        // Rolling hills that grow strongest in the foothills
+        float foothill = Smooth(-800f, 600f, d) * (1f - Smooth(2500f, 4500f, d));
+        float hillAmp = 12f + 55f * foothill;
+        ground += (Fbm(x * 0.00022f, z * 0.00022f, 2) - 0.5f) * 24f;
+        ground += (Fbm(x * 0.0007f, z * 0.00035f, 3) - 0.5f) * 3f * hillAmp;
+        ground += (Fbm(x * 0.003f, z * 0.003f, 3) - 0.5f) * 5f;
+
+        // The mountains rise steadily west of the front...
+        ground += 460f * Smooth(500f, 5200f, d);
+
+        // ...with sharp ridges and peaks on top, bent a little so they don't look regular.
+        float wx = x + (Fbm(x * 0.0004f, z * 0.0004f, 3) - 0.5f) * 1400f;
+        float wz = z + (Fbm(x * 0.0004f + 31f, z * 0.0004f + 31f, 3) - 0.5f) * 1400f;
+        ground += 360f * Smooth(900f, 3600f, d) * Ridged(wx * 0.0007f, wz * 0.0007f, 6);
+
+        // Hogbacks: long tilted ridges that line the mountain front, running north to south.
+        float hogMask = Smooth(0f, 300f, d) * (1f - Smooth(1500f, 2600f, d));
+        if (hogMask > 0f)
+        {
+            float bend = (Fbm(z * 0.0008f, 5f, 2) - 0.5f) * 3f;
+            float strike = 1f - Mathf.Abs(2f * Mathf.PerlinNoise(x * 0.0016f + bend + 200f, z * 0.00022f + 200f) - 1f);
+            ground += 55f * hogMask * strike * strike * strike;
+        }
+
+        // Far away from the map, in every direction, the land rises into lower mountains.
+        float outside = Mathf.Max(Mathf.Max(-x, x - Size), Mathf.Max(-z, z - Size));
+        float far = Smooth(8000f, 20000f, outside);
+        if (far > 0f)
+        {
+            float fx = x + (Fbm(x * 0.0003f + 71f, z * 0.0003f + 71f, 3) - 0.5f) * 2500f;
+            float fz = z + (Fbm(x * 0.0003f + 93f, z * 0.0003f + 93f, 3) - 0.5f) * 2500f;
+            ground += far * (110f + 300f * Ridged(fx * 0.0004f, fz * 0.0004f, 6));
+        }
+
+        // A mountain range along the far (east) shore of the lake, like Ohrid's Galicica.
+        float lakeR = LakeR(x, z);
+        if (lakeR < 3.4f)
+        {
+            float angle = Mathf.Atan2(z - LakeZ, x - LakeX);
+            float east = Smooth(0.15f, 0.75f, Mathf.Cos(angle));
+            float rim = Smooth(1.05f, 1.6f, lakeR) * (1f - Smooth(2.4f, 3.4f, lakeR));
+            if (east * rim > 0f)
+                ground += 170f * east * rim * (0.35f + 1.4f * Ridged(x * 0.0006f, z * 0.0006f, 6));
+        }
+
+        ground = ApplyRivers(ground, x, z);
+        ground = Mathf.Max(ground, 2f);
+
+        // The lake basin: a shallow shelf near the shore, then a deep bowl.
+        if (lakeR < 1.45f)
+        {
+            if (lakeR < 1f)
+                ground = LakeLevel - 140f * (1f - Smooth(0.55f, 1f, lakeR));
+            else
+                ground = Mathf.Lerp(LakeLevel, ground, Smooth(1f, 1.45f, lakeR));
+        }
+
+        // The sea to the north: the land slopes down to a beach, then the sea floor drops away.
+        float coastZ = Size + 4500f + (Fbm(x * 0.00012f, 3.3f, 3) - 0.5f) * 4000f;
+        float over = z - coastZ;
+        float toSea = Smooth(-3500f, 0f, over);
+        float profile = 5f - 150f * Smooth(0f, 6000f, over);
+        ground = Mathf.Lerp(ground, profile, toSea);
+
+        return Mathf.Max(ground, -Floor + 2f);
+    }
+
+    static float Fbm(float x, float z, int octaves)
+    {
+        float sum = 0f, amplitude = 0.5f, frequency = 1f, total = 0f;
+        for (int i = 0; i < octaves; i++)
+        {
+            sum += Mathf.PerlinNoise(x * frequency + 500f, z * frequency + 500f) * amplitude;
+            total += amplitude;
+            amplitude *= 0.5f;
+            frequency *= 2f;
+        }
+        return sum / total;
+    }
+
+    // Noise with sharp crests, like mountain ridgelines.
+    static float Ridged(float x, float z, int octaves)
+    {
+        float sum = 0f, amplitude = 0.5f, frequency = 1f, total = 0f, weight = 1f;
+        for (int i = 0; i < octaves; i++)
+        {
+            float n = Mathf.PerlinNoise(x * frequency + 900f, z * frequency + 900f);
+            n = 1f - Mathf.Abs(2f * n - 1f);
+            n *= n;
+            sum += n * amplitude * weight;
+            weight = Mathf.Clamp01(n * 2f);
+            total += amplitude;
+            amplitude *= 0.5f;
+            frequency *= 2.1f;
+        }
+        return sum / total;
+    }
+
+    static float Smooth(float from, float to, float value)
+    {
+        float t = Mathf.Clamp01((value - from) / (to - from));
+        return t * t * (3f - 2f * t);
+    }
+
+    static float SmoothMin(float a, float b, float k)
+    {
+        float h = Mathf.Max(k - Mathf.Abs(a - b), 0f) / k;
+        return Mathf.Min(a, b) - h * h * k * 0.25f;
+    }
+
+    // ---------- Ground paint ----------
+
+    // Layer order: grass, dirt, sand, rock, snow
+    static float[,,] BuildAlphamaps(TerrainData data, int i, int j, int res)
+    {
+        var maps = new float[res, res, 5];
+        for (int y = 0; y < res; y++)
+        {
+            for (int x = 0; x < res; x++)
+            {
+                float nx = x / (float)(res - 1);
+                float ny = y / (float)(res - 1);
+                float wx = (i + nx) * Size;
+                float wz = (j + ny) * Size;
+                float height = data.GetInterpolatedHeight(nx, ny) - Floor;
+                float slope = data.GetSteepness(nx, ny);
+                float patch = Mathf.PerlinNoise(wx * 0.0029f + 300f, wz * 0.0029f + 300f);
+
+                // Sand along river banks, the lake shore and the sea beach
+                float margin = 10000f;
+                foreach (var river in Rivers)
+                    margin = Mathf.Min(margin, river.Distance(wx, wz) - river.HalfWidth(wx, river.Side(wx, wz)));
+                float sand = 1f - Smooth(0f, 14f, margin);
+                sand = Mathf.Max(sand, 1f - Smooth(3f, 9f, height));
+                if (LakeR(wx, wz) < 1.4f)
+                    sand = Mathf.Max(sand, 1f - Smooth(LakeLevel + 0.3f, LakeLevel + 3f, height));
+
+                float rock = Mathf.Max(Smooth(26f, 40f, slope), Smooth(480f, 640f, height) * 0.6f);
+                float alpine = Smooth(300f, 520f, height);
+                float dirtPatches = Mathf.Clamp01((patch - 0.58f) * 3f) * 0.8f;
+                float snow = Smooth(590f, 680f, height + (patch - 0.5f) * 60f) * (1f - Smooth(34f, 50f, slope));
+
+                float open = (1f - sand) * (1f - rock);
+                float dirt = open * Mathf.Max(dirtPatches, alpine * 0.7f);
+                float grass = open - dirt;
+                float sandWeight = sand * (1f - rock);
+
+                maps[y, x, 0] = grass * (1f - snow);
+                maps[y, x, 1] = dirt * (1f - snow);
+                maps[y, x, 2] = sandWeight * (1f - snow);
+                maps[y, x, 3] = rock * (1f - snow);
+                maps[y, x, 4] = snow;
+            }
+        }
+        return maps;
+    }
+
+    static TerrainLayer[] BuildLayers()
+    {
+        return new[]
+        {
+            MakeLayer("Grass", new Color(0.20f, 0.34f, 0.10f), new Color(0.38f, 0.48f, 0.18f), 1),
+            MakeLayer("Dirt", new Color(0.34f, 0.25f, 0.15f), new Color(0.48f, 0.37f, 0.23f), 2),
+            MakeLayer("Sand", new Color(0.66f, 0.60f, 0.42f), new Color(0.78f, 0.72f, 0.54f), 3),
+            MakeLayer("Rock", new Color(0.34f, 0.33f, 0.32f), new Color(0.55f, 0.53f, 0.50f), 4),
+            MakeLayer("Snow", new Color(0.82f, 0.85f, 0.90f), new Color(0.96f, 0.97f, 0.99f), 5),
+        };
+    }
+
+    static TerrainLayer MakeLayer(string name, Color dark, Color light, int seed)
+    {
+        string texturePath = TextureDir + "/" + name + ".png";
+        File.WriteAllBytes(texturePath, MakeTexture(dark, light, seed).EncodeToPNG());
+        AssetDatabase.ImportAsset(texturePath);
+
+        var layer = new TerrainLayer();
+        layer.diffuseTexture = AssetDatabase.LoadAssetAtPath<Texture2D>(texturePath);
+        layer.tileSize = new Vector2(16f, 16f);
+        string layerPath = TerrainDir + "/" + name + ".terrainlayer";
+        AssetDatabase.DeleteAsset(layerPath);
+        AssetDatabase.CreateAsset(layer, layerPath);
+        return layer;
+    }
+
+    // A simple repeating noise texture. These are placeholders for your own textures.
+    static Texture2D MakeTexture(Color dark, Color light, int seed)
+    {
+        const int n = 256;
+        var texture = new Texture2D(n, n, TextureFormat.RGBA32, true);
+        var pixels = new Color[n * n];
+        float offset = 100f + seed * 37f;
+        for (int y = 0; y < n; y++)
+        {
+            for (int x = 0; x < n; x++)
+            {
+                float u = x / (float)n;
+                float v = y / (float)n;
+                float broad = Tileable(u, v, 5f, offset);
+                float fine = Tileable(u, v, 32f, offset + 11f);
+                float t = Mathf.Clamp01(broad * 0.55f + fine * 0.45f);
+                pixels[y * n + x] = Color.Lerp(dark, light, t);
+            }
+        }
+        texture.SetPixels(pixels);
+        texture.Apply();
+        return texture;
+    }
+
+    // Noise that repeats seamlessly across the texture edges.
+    static float Tileable(float u, float v, float frequency, float offset)
+    {
+        float x = u * frequency;
+        float y = v * frequency;
+        float a = Mathf.PerlinNoise(offset + x, offset + y);
+        float b = Mathf.PerlinNoise(offset + x - frequency, offset + y);
+        float c = Mathf.PerlinNoise(offset + x, offset + y - frequency);
+        float d = Mathf.PerlinNoise(offset + x - frequency, offset + y - frequency);
+        return a * (1f - u) * (1f - v) + b * u * (1f - v) + c * (1f - u) * v + d * u * v;
+    }
+
+    // ---------- Water ----------
+
+    static Vector3 ToWorld(float x, float y, float z)
+    {
+        return new Vector3(x - Size / 2f, y, z - Size / 2f);
+    }
+
+    // A river is a flat ribbon that follows the river downhill. It starts as a thin stream
+    // in the far western mountains and stops where it meets the lake.
+    static GameObject BuildRiverObject(River river, int index, Material material)
+    {
+        const float step = 12f;
+        var vertices = new List<Vector3>();
+        var uvs = new List<Vector2>();
+        var triangles = new List<int>();
+
+        for (float x = -12000f; x <= Size + 800f; x += step)
+        {
+            float z = river.Center(x);
+
+            Vector2 side = new Vector2(-river.Slope(x), 1f).normalized;
+            float halfL = river.HalfWidth(x, -1f) + 8f;
+            float halfR = river.HalfWidth(x, 1f) + 8f;
+            float y = river.Surface(x) - 0.02f;
+
+            Vector2 left = new Vector2(x - side.x * halfL, z - side.y * halfL);
+            Vector2 right = new Vector2(x + side.x * halfR, z + side.y * halfR);
+
+            vertices.Add(ToWorld(left.x, y, left.y));
+            vertices.Add(ToWorld(right.x, y, right.y));
+            uvs.Add(new Vector2(0f, x / 40f));
+            uvs.Add(new Vector2(1f, x / 40f));
+
+            int count = vertices.Count;
+            if (count >= 4)
+            {
+                int a = count - 4, b = count - 3, c = count - 2, d = count - 1;
+                triangles.Add(a); triangles.Add(b); triangles.Add(c);
+                triangles.Add(b); triangles.Add(d); triangles.Add(c);
+            }
+
+            // Keep going until both banks are out in the lake, so the wide mouth has no gap.
+            if (LakeR(left.x, left.y) < 0.98f && LakeR(right.x, right.y) < 0.98f)
+                break;
+        }
+
+        var normals = new Vector3[vertices.Count];
+        for (int i = 0; i < normals.Length; i++)
+            normals[i] = Vector3.up;
+
+        var mesh = new Mesh();
+        mesh.name = "River " + (index + 1);
+        mesh.SetVertices(vertices);
+        mesh.SetNormals(normals);
+        mesh.SetUVs(0, uvs);
+        mesh.SetTriangles(triangles, 0);
+        mesh.RecalculateBounds();
+
+        string meshPath = TerrainDir + "/River" + (index + 1) + ".asset";
+        AssetDatabase.DeleteAsset(meshPath);
+        AssetDatabase.CreateAsset(mesh, meshPath);
+
+        var go = new GameObject("River " + (index + 1));
+        go.AddComponent<MeshFilter>().sharedMesh = mesh;
+        go.AddComponent<MeshRenderer>().sharedMaterial = material;
+        return go;
+    }
+
+    // The lake surface is a flat shape that follows the shoreline exactly.
+    static GameObject BuildLakeObject(Material material)
+    {
+        const int n = 256;
+        var vertices = new Vector3[n + 1];
+        var normals = new Vector3[n + 1];
+        var uvs = new Vector2[n + 1];
+        vertices[0] = ToWorld(LakeX, LakeLevel, LakeZ);
+        normals[0] = Vector3.up;
+        uvs[0] = Vector2.zero;
+        for (int k = 0; k < n; k++)
+        {
+            float angle = k * Mathf.PI * 2f / n;
+            float dirX = Mathf.Cos(angle);
+            float dirZ = Mathf.Sin(angle);
+            // The lake's size grows evenly along a straight line from its centre,
+            // so the shore is where that line reaches 1.02.
+            float distance = 1.02f / LakeR(LakeX + dirX, LakeZ + dirZ);
+            vertices[k + 1] = ToWorld(LakeX + dirX * distance, LakeLevel, LakeZ + dirZ * distance);
+            normals[k + 1] = Vector3.up;
+            uvs[k + 1] = new Vector2(dirX, dirZ);
+        }
+
+        var triangles = new int[n * 3];
+        for (int k = 0; k < n; k++)
+        {
+            triangles[k * 3] = 0;
+            triangles[k * 3 + 1] = (k + 1) % n + 1;
+            triangles[k * 3 + 2] = k + 1;
+        }
+
+        var mesh = new Mesh();
+        mesh.name = "Lake";
+        mesh.vertices = vertices;
+        mesh.normals = normals;
+        mesh.uv = uvs;
+        mesh.triangles = triangles;
+        mesh.RecalculateBounds();
+
+        string meshPath = TerrainDir + "/Lake.asset";
+        AssetDatabase.DeleteAsset(meshPath);
+        AssetDatabase.CreateAsset(mesh, meshPath);
+
+        var go = new GameObject("Lake");
+        go.AddComponent<MeshFilter>().sharedMesh = mesh;
+        go.AddComponent<MeshRenderer>().sharedMaterial = material;
+        return go;
+    }
+
+    static Material BuildWaterMaterial(string name, Color color)
+    {
+        Shader shader = GraphicsSettings.defaultRenderPipeline != null
+            ? Shader.Find("Universal Render Pipeline/Lit")
+            : Shader.Find("Standard");
+        var material = new Material(shader);
+        material.color = color;
+        string path = TerrainDir + "/" + name + ".mat";
+        AssetDatabase.DeleteAsset(path);
+        AssetDatabase.CreateAsset(material, path);
+        return material;
+    }
+}
+
+===== FILE: Assets\Cityscape\Resources\CityscapeDistanceBlur.shader =====
+
+// Distance blur for the built-in render pipeline. Pixels farther than the focus distance
+// are softened, like a distant-horizon haze. Used by DistanceBlur.cs.
+Shader "Hidden/Cityscape/DistanceBlur"
+{
+    Properties { _MainTex ("Texture", 2D) = "white" {} }
+    SubShader
+    {
+        Cull Off ZWrite Off ZTest Always
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert_img
+            #pragma fragment frag
+            #include "UnityCG.cginc"
+
+            sampler2D _MainTex;
+            float4 _MainTex_TexelSize;
+            sampler2D_float _CameraDepthTexture;
+            float4 _BlurParams; // x focus, y range, z max radius (pixels), w base softness 0..1
+
+            float4 frag (v2f_img i) : SV_Target
+            {
+                float depth = LinearEyeDepth(SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, i.uv));
+                float t = saturate((depth - _BlurParams.x) / max(_BlurParams.y, 1.0));
+                t = t * t * (3.0 - 2.0 * t);
+                float amount = saturate(t + _BlurParams.w) * _BlurParams.z;
+
+                float4 sum = tex2D(_MainTex, i.uv);
+                if (amount < 0.05)
+                    return sum;
+
+                float2 px = _MainTex_TexelSize.xy * amount;
+                float w = 1.0;
+                [unroll]
+                for (int k = 1; k <= 12; k++)
+                {
+                    float r = sqrt(k / 12.0);
+                    float a = k * 2.39996;
+                    float2 o = float2(cos(a), sin(a)) * r * px;
+                    sum += tex2D(_MainTex, i.uv + o);
+                    w += 1.0;
+                }
+                return sum / w;
+            }
+            ENDCG
+        }
+    }
+    Fallback Off
+}
+
+===== FILE: Assets\Cityscape\Scripts\BuildingSystem.cs =====
+
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+// Grid building placement.
+//
+//   B or 1-9   start placing (1-9 picks the building type)      R   rotate a quarter turn
+//   Left click place (a short click; dragging still moves the map)
+//   Right click / Esc  stop placing                             X   remove mode: click a building
+//
+// The grid is made of square cells (cellSize metres). A building's footprint (for example 6 x 6 cells)
+// is the building ONLY. Around it a "clearance" of free cells is kept (default 2) where you add
+// parking, gardens and so on by hand later. While placing, the grid lines, the footprint and the
+// clearance zone are drawn on the ground automatically:
+//     green / red cells  = the building (green = can build, red = cannot)
+//     yellow cells       = clearance that stays free
+//     faint red cells    = space reserved around buildings that already exist
+//
+// CityCamera adds this component automatically. To change the parameters in the Inspector, add the
+// component to the camera yourself (Add Component > Building System) and edit it there.
+public class BuildingSystem : MonoBehaviour
+{
+    // ================= PARAMETERS =================
+    [Header("Grid")]
+    [Tooltip("Size of one grid cell in metres. A 6 x 6 building is then 6 x cellSize metres wide.")]
+    public float cellSize = 5f;
+    [Tooltip("Default free cells kept around every building (unless the type sets its own).")]
+    public int defaultClearance = 2;
+    [Tooltip("Extra grid cells shown around the clearance zone while placing.")]
+    public int gridPadding = 5;
+
+    [Header("Rules")]
+    [Tooltip("Steepest ground a building may stand on, in degrees. The allowed height difference scales with the footprint: 22 degrees on a 30 m wide building is about 12 m.")]
+    public float maxSlopeDegrees = 22f;
+    [Tooltip("Ground lower than this (metres above sea level) counts as sea.")]
+    public float minGroundHeight = 2f;
+    [Tooltip("How close to the edge of the map you may build, in metres.")]
+    public float mapEdgeMargin = 100f;
+    [Tooltip("How far the building reaches below the lowest corner, so it never floats on a slope.")]
+    public float foundationDepth = 1f;
+
+    [Header("Building types (placeholder blocks)")]
+    public List<BuildingType> types = new List<BuildingType>
+    {
+        new BuildingType("Skyscraper",   6, 6, 120f, new Color(0.45f, 0.58f, 0.72f)),
+        new BuildingType("Office block", 6, 6,  45f, new Color(0.70f, 0.72f, 0.75f)),
+        new BuildingType("Apartments",   6, 6,  24f, new Color(0.80f, 0.62f, 0.48f)),
+    };
+    // ===============================================
+
+    [HideInInspector] public Terrain terrain;
+    [HideInInspector] public Camera cam;
+
+    public static readonly List<PlacedBuilding> All = new List<PlacedBuilding>();
+    public static bool ModeActive { get; private set; }
+    public static int EscapeHandledFrame = -1;
+
+    enum Mode { None, Place, Remove }
+    Mode mode;
+    int selected;
+    int rotation;
+
+    readonly List<MeshCollider> waterColliders = new List<MeshCollider>();
+
+    // overlay (grid lines, coloured cells) and ghost
+    GameObject fillObject, lineObject, ghostRoot;
+    Mesh fillMesh, lineMesh;
+    Material fillMaterial, lineMaterial, ghostMaterial, doorGhostMaterial, doorMaterial;
+    Renderer[] ghostRenderers = new Renderer[0];
+
+    // state of the current placement
+    bool dirty = true;
+    int curX, curZ, curType = -1, curRot = -1, curW, curD, curClr;
+    float curLift = -1f;
+    bool valid;
+    string reason;
+    float minH, maxH;
+
+    // click detection (a click places; a drag pans the map)
+    bool leftOnMap, rightOnMap;
+    Vector2 leftStart, rightStart;
+
+    PlacedBuilding hovered;
+
+    readonly List<Vector3> vertices = new List<Vector3>();
+    readonly List<Color> colors = new List<Color>();
+    readonly List<int> indices = new List<int>();
+
+    // bar layout (in 1080-tall virtual pixels, same as MenuUI)
+    const float BtnW = 250f, BtnH = 70f, BtnGap = 10f, BarPad = 12f, BarCenterY = 1018f;
+
+    void Start()
+    {
+        All.Clear();
+        if (terrain == null)
+        {
+            var go = GameObject.Find("Terrain");
+            if (go != null) terrain = go.GetComponent<Terrain>();
+        }
+        if (cam == null) cam = Camera.main;
+
+        // Rivers and the lake get colliders so we can tell whether a spot is under water.
+        var water = GameObject.Find("Water");
+        if (water != null)
+        {
+            foreach (Transform child in water.transform)
+            {
+                if (!(child.name.StartsWith("River") || child.name == "Lake")) continue;
+                var mf = child.GetComponent<MeshFilter>();
+                if (mf == null || mf.sharedMesh == null) continue;
+                var mc = child.gameObject.AddComponent<MeshCollider>();
+                mc.sharedMesh = mf.sharedMesh;
+                waterColliders.Add(mc);
+            }
+        }
+
+        Shader sprite = Shader.Find("Sprites/Default");
+        fillMaterial = new Material(sprite) { renderQueue = 3000 };
+        lineMaterial = new Material(sprite) { renderQueue = 3001 };
+        ghostMaterial = new Material(sprite) { renderQueue = 3002 };
+        doorGhostMaterial = new Material(sprite) { renderQueue = 3002 };
+        doorMaterial = NewLit(new Color(0.12f, 0.12f, 0.14f));
+
+        fillMesh = new Mesh { name = "Placement cells" };
+        lineMesh = new Mesh { name = "Placement grid" };
+        fillObject = MakeOverlayObject("Placement cells", fillMesh, fillMaterial);
+        lineObject = MakeOverlayObject("Placement grid", lineMesh, lineMaterial);
+        HideOverlay();
+    }
+
+    void OnDestroy()
+    {
+        All.Clear();
+        ModeActive = false;
+    }
+
+    // ---------- Per-frame logic ----------
+
+    void Update()
+    {
+        if (cam == null || terrain == null) return;
+        if (PauseMenu.IsOpen) { HideOverlay(); return; }
+
+        int n = GameInput.NumberKey();
+        if (n >= 1 && n <= types.Count) { selected = n - 1; SetMode(Mode.Place); }
+        if (GameInput.BuildPressed()) SetMode(mode == Mode.Place ? Mode.None : Mode.Place);
+        if (GameInput.RemovePressed()) SetMode(mode == Mode.Remove ? Mode.None : Mode.Remove);
+        if (mode == Mode.Place && GameInput.RotatePressed()) { rotation = (rotation + 1) & 3; dirty = true; }
+        if (mode != Mode.None && GameInput.EscapePressed())
+        {
+            SetMode(Mode.None);
+            EscapeHandledFrame = Time.frameCount;
+        }
+
+        Vector2 mp = GameInput.MousePosition;
+        bool overBar = BarRect().Contains(ToVirtual(mp));
+
+        // A short press-and-release is a click; moving the mouse in between makes it a drag (map pan / orbit).
+        if (GameInput.LeftPressed()) { leftOnMap = !overBar; leftStart = mp; }
+        if (GameInput.RightPressed()) { rightOnMap = !overBar; rightStart = mp; }
+        bool leftClick = false, rightClick = false;
+        if (GameInput.LeftReleased())
+        {
+            leftClick = leftOnMap && (mp - leftStart).sqrMagnitude < 64f;
+            leftOnMap = false;
+        }
+        if (GameInput.RightReleased())
+        {
+            rightClick = rightOnMap && (mp - rightStart).sqrMagnitude < 64f;
+            rightOnMap = false;
+        }
+
+        if (mode == Mode.None)
+        {
+            HideOverlay();
+            return;
+        }
+
+        if (rightClick)
+        {
+            SetMode(Mode.None);
+            HideOverlay();
+            return;
+        }
+
+        if (mode == Mode.Place)
+        {
+            SetHovered(null);
+            Vector3 groundPoint;
+            if (!overBar && GroundRay(cam.ScreenPointToRay(mp), out groundPoint))
+                UpdatePlacement(groundPoint, leftClick);
+            else
+                HideOverlay();
+        }
+        else // Remove
+        {
+            HideOverlay();
+            PlacedBuilding b = null;
+            RaycastHit hit;
+            if (!overBar && Physics.Raycast(cam.ScreenPointToRay(mp), out hit, 300000f))
+                b = hit.collider.GetComponentInParent<PlacedBuilding>();
+            SetHovered(b);
+            if (leftClick && b != null)
+            {
+                All.Remove(b);
+                if (hovered == b) hovered = null;
+                Destroy(b.gameObject);
+                dirty = true;
+            }
+        }
+    }
+
+    void SetMode(Mode m)
+    {
+        mode = m;
+        ModeActive = m != Mode.None;
+        dirty = true;
+        if (m != Mode.Remove) SetHovered(null);
+    }
+
+    void SetHovered(PlacedBuilding b)
+    {
+        if (hovered == b) return;
+        if (hovered != null && hovered.blockRenderer != null)
+            hovered.blockRenderer.material.color = hovered.baseColor;
+        hovered = b;
+        if (hovered != null && hovered.blockRenderer != null)
+            hovered.blockRenderer.material.color = new Color(0.9f, 0.25f, 0.2f);
+    }
+
+    void UpdatePlacement(Vector3 point, bool leftClick)
+    {
+        BuildingType t = types[selected];
+        bool odd = (rotation & 1) == 1;
+        int rw = odd ? t.depth : t.width;
+        int rd = odd ? t.width : t.depth;
+        float c = cellSize;
+
+        // Snap so the footprint lines up with the grid and is centred on the cursor.
+        int ox = Mathf.RoundToInt((point.x - rw * c * 0.5f) / c);
+        int oz = Mathf.RoundToInt((point.z - rd * c * 0.5f) / c);
+
+        float dist = Vector3.Distance(cam.transform.position, point);
+        float lift = Mathf.Round(Mathf.Clamp(dist * 0.0012f, 0.2f, 4f) * 4f) / 4f;
+
+        if (dirty || ox != curX || oz != curZ || selected != curType || rotation != curRot || lift != curLift)
+        {
+            curX = ox; curZ = oz; curType = selected; curRot = rotation; curLift = lift;
+            curW = rw; curD = rd; curClr = ClearanceOf(t);
+            dirty = false;
+            Rebuild(t, lift);
+        }
+
+        fillObject.SetActive(true);
+        lineObject.SetActive(true);
+        if (ghostRoot != null) ghostRoot.SetActive(true);
+
+        if (leftClick && valid)
+            Place(t);
+    }
+
+    // Finds where a ray meets the terrain surface, by stepping along it and then narrowing in.
+    // (Done by height instead of with a collider, so it works even if the Terrain Physics module is off.)
+    bool GroundRay(Ray ray, out Vector3 point)
+    {
+        point = Vector3.zero;
+        float t = 0f, prevT = 0f, step = 4f;
+        while (t < 60000f)
+        {
+            t += step;
+            Vector3 p = ray.GetPoint(t);
+            if (p.y <= Ground(p.x, p.z))
+            {
+                float lo = prevT, hi = t;
+                for (int i = 0; i < 24; i++)
+                {
+                    float mid = (lo + hi) * 0.5f;
+                    Vector3 m = ray.GetPoint(mid);
+                    if (m.y > Ground(m.x, m.z)) lo = mid; else hi = mid;
+                }
+                point = ray.GetPoint(hi);
+                return true;
+            }
+            prevT = t;
+            step = Mathf.Max(4f, t * 0.01f);
+        }
+        return false;
+    }
+
+    int ClearanceOf(BuildingType t) { return t.clearance >= 0 ? t.clearance : defaultClearance; }
+
+    float Ground(float x, float z)
+    {
+        return terrain.SampleHeight(new Vector3(x, 0f, z)) + terrain.transform.position.y;
+    }
+
+    // ---------- Rules ----------
+
+    string Validate()
+    {
+        float c = cellSize;
+        Vector3 tp = terrain.transform.position;
+        Vector3 ts = terrain.terrainData.size;
+        float x0 = curX * c, x1 = (curX + curW) * c, z0 = curZ * c, z1 = (curZ + curD) * c;
+        if (x0 < tp.x + mapEdgeMargin || x1 > tp.x + ts.x - mapEdgeMargin ||
+            z0 < tp.z + mapEdgeMargin || z1 > tp.z + ts.z - mapEdgeMargin)
+            return "Outside the map";
+
+        minH = float.MaxValue;
+        maxH = float.MinValue;
+        bool water = false;
+        for (int i = 0; i <= curW; i++)
+        {
+            for (int j = 0; j <= curD; j++)
+            {
+                float x = (curX + i) * c, z = (curZ + j) * c;
+                float h = Ground(x, z);
+                minH = Mathf.Min(minH, h);
+                maxH = Mathf.Max(maxH, h);
+                if (h < minGroundHeight || IsWater(x, z, h))
+                    water = true;
+            }
+        }
+        if (water) return "Can't build on water";
+        float longestSide = Mathf.Max(curW, curD) * c;
+        if (maxH - minH > Mathf.Tan(maxSlopeDegrees * Mathf.Deg2Rad) * longestSide)
+            return "Ground is too steep";
+
+        foreach (var b in All)
+        {
+            int gap = Mathf.Max(curClr, b.clearance);
+            if (curX < b.cellX + b.width + gap && curX + curW > b.cellX - gap &&
+                curZ < b.cellZ + b.depth + gap && curZ + curD > b.cellZ - gap)
+                return "Too close to another building";
+        }
+        return null;
+    }
+
+    bool IsWater(float x, float z, float groundHeight)
+    {
+        var ray = new Ray(new Vector3(x, 5000f, z), Vector3.down);
+        RaycastHit hit;
+        for (int k = 0; k < waterColliders.Count; k++)
+            if (waterColliders[k].Raycast(ray, out hit, 6000f) && hit.point.y > groundHeight - 0.3f)
+                return true;
+        return false;
+    }
+
+    // ---------- Overlay (grid, cells, ghost) ----------
+
+    void Rebuild(BuildingType t, float lift)
+    {
+        minH = float.MaxValue;
+        maxH = float.MinValue;
+        reason = Validate();
+        valid = reason == null;
+        if (minH > maxH) // the check stopped early (outside the map): use the ground in the middle
+            minH = maxH = Ground((curX + curW * 0.5f) * cellSize, (curZ + curD * 0.5f) * cellSize);
+        BuildOverlay(lift);
+        RebuildGhost(t);
+    }
+
+    void BuildOverlay(float lift)
+    {
+        float c = cellSize;
+        int ring = curClr + gridPadding;
+        int px0 = curX - ring, pz0 = curZ - ring;
+        int nx = curW + ring * 2, nz = curD + ring * 2;
+
+        // ground height at every corner of the patch
+        var H = new float[(nx + 1) * (nz + 1)];
+        for (int j = 0; j <= nz; j++)
+            for (int i = 0; i <= nx; i++)
+                H[j * (nx + 1) + i] = Ground((px0 + i) * c, (pz0 + j) * c) + lift;
+
+        // what each cell is: 0 nothing, 1 footprint, 2 clearance, plus 4 if inside an existing building's reserved space
+        var cls = new int[nx * nz];
+        for (int j = 0; j < nz; j++)
+        {
+            for (int i = 0; i < nx; i++)
+            {
+                int cx = px0 + i, cz = pz0 + j;
+                int v = 0;
+                if (cx >= curX && cx < curX + curW && cz >= curZ && cz < curZ + curD) v = 1;
+                else if (cx >= curX - curClr && cx < curX + curW + curClr && cz >= curZ - curClr && cz < curZ + curD + curClr) v = 2;
+                foreach (var b in All)
+                {
+                    int g = b.clearance;
+                    if (cx >= b.cellX - g && cx < b.cellX + b.width + g && cz >= b.cellZ - g && cz < b.cellZ + b.depth + g)
+                    { v |= 4; break; }
+                }
+                cls[j * nx + i] = v;
+            }
+        }
+
+        Color good = new Color(0.25f, 0.95f, 0.45f), bad = new Color(1f, 0.3f, 0.25f);
+        Color main = valid ? good : bad;
+
+        // coloured cells
+        vertices.Clear(); colors.Clear(); indices.Clear();
+        for (int j = 0; j < nz; j++)
+        {
+            for (int i = 0; i < nx; i++)
+            {
+                int v = cls[j * nx + i];
+                if (v == 0) continue;
+                Color col;
+                if ((v & 1) != 0) col = new Color(main.r, main.g, main.b, 0.38f);
+                else if ((v & 4) != 0) col = new Color(1f, 0.25f, 0.2f, 0.18f);
+                else col = new Color(1f, 0.85f, 0.3f, 0.2f);
+
+                int s = vertices.Count;
+                vertices.Add(Corner(H, nx, px0, pz0, i, j, c));
+                vertices.Add(Corner(H, nx, px0, pz0, i + 1, j, c));
+                vertices.Add(Corner(H, nx, px0, pz0, i + 1, j + 1, c));
+                vertices.Add(Corner(H, nx, px0, pz0, i, j + 1, c));
+                for (int q = 0; q < 4; q++) colors.Add(col);
+                indices.Add(s); indices.Add(s + 1); indices.Add(s + 2);
+                indices.Add(s); indices.Add(s + 2); indices.Add(s + 3);
+            }
+        }
+        fillMesh.Clear();
+        fillMesh.SetVertices(vertices);
+        fillMesh.SetColors(colors);
+        fillMesh.SetTriangles(indices, 0);
+        fillMesh.RecalculateBounds();
+
+        // grid lines: bright around the footprint, medium in the clearance zone, faint further out
+        vertices.Clear(); colors.Clear(); indices.Clear();
+        Color faint = new Color(1f, 1f, 1f, 0.2f);
+        Color mid = new Color(1f, 0.9f, 0.4f, 0.6f);
+        Color bright = new Color(main.r, main.g, main.b, 1f);
+
+        for (int j = 0; j <= nz; j++)           // lines running along x
+        {
+            for (int i = 0; i < nx; i++)
+            {
+                int a = j > 0 ? cls[(j - 1) * nx + i] : 0;
+                int b = j < nz ? cls[j * nx + i] : 0;
+                AddLine(Corner(H, nx, px0, pz0, i, j, c), Corner(H, nx, px0, pz0, i + 1, j, c), LineColor(a, b, bright, mid, faint));
+            }
+        }
+        for (int i = 0; i <= nx; i++)           // lines running along z
+        {
+            for (int j = 0; j < nz; j++)
+            {
+                int a = i > 0 ? cls[j * nx + (i - 1)] : 0;
+                int b = i < nx ? cls[j * nx + i] : 0;
+                AddLine(Corner(H, nx, px0, pz0, i, j, c), Corner(H, nx, px0, pz0, i, j + 1, c), LineColor(a, b, bright, mid, faint));
+            }
+        }
+        lineMesh.Clear();
+        lineMesh.SetVertices(vertices);
+        lineMesh.SetColors(colors);
+        lineMesh.SetIndices(indices, MeshTopology.Lines, 0);
+        lineMesh.RecalculateBounds();
+    }
+
+    static Vector3 Corner(float[] H, int nx, int px0, int pz0, int i, int j, float c)
+    {
+        return new Vector3((px0 + i) * c, H[j * (nx + 1) + i], (pz0 + j) * c);
+    }
+
+    static Color LineColor(int a, int b, Color bright, Color mid, Color faint)
+    {
+        if ((a & 1) != 0 || (b & 1) != 0) return bright;
+        if ((a & 2) != 0 || (b & 2) != 0) return mid;
+        return faint;
+    }
+
+    void AddLine(Vector3 p, Vector3 q, Color col)
+    {
+        int s = vertices.Count;
+        vertices.Add(p); vertices.Add(q);
+        colors.Add(col); colors.Add(col);
+        indices.Add(s); indices.Add(s + 1);
+    }
+
+    void RebuildGhost(BuildingType t)
+    {
+        if (ghostRoot != null) Destroy(ghostRoot);
+
+        Color tint = valid ? new Color(0.3f, 0.95f, 0.5f, 0.55f) : new Color(1f, 0.3f, 0.25f, 0.55f);
+        ghostMaterial.color = tint;
+        doorGhostMaterial.color = new Color(tint.r * 0.4f, tint.g * 0.4f, tint.b * 0.4f, 0.8f);
+
+        float below = (maxH - minH) + foundationDepth;
+        Renderer r;
+        ghostRoot = MakeBuildingObject(t, below, ghostMaterial, doorGhostMaterial, false, out r);
+        ghostRoot.name = "Placement ghost";
+        ghostRoot.transform.SetPositionAndRotation(
+            new Vector3((curX + curW * 0.5f) * cellSize, maxH, (curZ + curD * 0.5f) * cellSize),
+            Quaternion.Euler(0f, rotation * 90f, 0f));
+    }
+
+    GameObject MakeOverlayObject(string name, Mesh mesh, Material mat)
+    {
+        var go = new GameObject(name);
+        go.AddComponent<MeshFilter>().sharedMesh = mesh;
+        var mr = go.AddComponent<MeshRenderer>();
+        mr.sharedMaterial = mat;
+        mr.shadowCastingMode = ShadowCastingMode.Off;
+        mr.receiveShadows = false;
+        return go;
+    }
+
+    void HideOverlay()
+    {
+        if (fillObject != null) fillObject.SetActive(false);
+        if (lineObject != null) lineObject.SetActive(false);
+        if (ghostRoot != null) ghostRoot.SetActive(false);
+        dirty = true;
+    }
+
+    // ---------- Placing ----------
+
+    // A building is a block that fills the footprint, with a dark "door" on its front side.
+    // The root sits at the highest ground under the footprint; the block reaches `below` metres down.
+    GameObject MakeBuildingObject(BuildingType t, float below, Material blockMat, Material doorMat, bool collider, out Renderer blockRenderer)
+    {
+        float c = cellSize;
+        float w0 = t.width * c, d0 = t.depth * c;
+        var root = new GameObject(t.name);
+
+        var block = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        block.name = "Block";
+        block.transform.SetParent(root.transform, false);
+        block.transform.localScale = new Vector3(w0, t.height + below, d0);
+        block.transform.localPosition = new Vector3(0f, (t.height - below) * 0.5f, 0f);
+        blockRenderer = block.GetComponent<Renderer>();
+        blockRenderer.sharedMaterial = blockMat;
+        if (!collider) Destroy(block.GetComponent<Collider>());
+
+        var door = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        door.name = "Entrance";
+        door.transform.SetParent(root.transform, false);
+        door.transform.localScale = new Vector3(Mathf.Min(c * 1.5f, w0 * 0.3f), 3f, 0.5f);
+        door.transform.localPosition = new Vector3(0f, 1.5f, d0 * 0.5f + 0.15f);
+        door.GetComponent<Renderer>().sharedMaterial = doorMat;
+        Destroy(door.GetComponent<Collider>());
+        return root;
+    }
+
+    void Place(BuildingType t)
+    {
+        Renderer block;
+        Material mat = NewLit(t.color);
+        float below = (maxH - minH) + foundationDepth;
+        GameObject go = MakeBuildingObject(t, below, mat, doorMaterial, true, out block);
+        go.name = t.name;
+        go.transform.SetPositionAndRotation(
+            new Vector3((curX + curW * 0.5f) * cellSize, maxH, (curZ + curD * 0.5f) * cellSize),
+            Quaternion.Euler(0f, rotation * 90f, 0f));
+
+        var pb = go.AddComponent<PlacedBuilding>();
+        pb.type = t;
+        pb.cellX = curX; pb.cellZ = curZ; pb.width = curW; pb.depth = curD;
+        pb.clearance = curClr;
+        pb.rotation = rotation;
+        pb.cellSize = cellSize;
+        pb.frontDirection = go.transform.forward;
+        pb.frontCenter = go.transform.position + go.transform.forward * (t.depth * cellSize * 0.5f);
+        pb.blockRenderer = block;
+        pb.baseColor = t.color;
+        All.Add(pb);
+        dirty = true;
+    }
+
+    static Material NewLit(Color color)
+    {
+        Material m;
+        var rp = GraphicsSettings.currentRenderPipeline;
+        if (rp != null && rp.defaultMaterial != null) m = new Material(rp.defaultMaterial);
+        else m = new Material(Shader.Find("Standard"));
+        m.color = color;
+        return m;
+    }
+
+    // ---------- Bar and text (OnGUI) ----------
+
+    Rect BarRect()
+    {
+        float w = (types.Count + 1) * (BtnW + BtnGap) - BtnGap + BarPad * 2f;
+        float h = BtnH + BarPad * 2f;
+        return new Rect((MenuUI.ScreenW - w) * 0.5f, BarCenterY - h * 0.5f, w, h);
+    }
+
+    static Vector2 ToVirtual(Vector2 screen)
+    {
+        float s = Screen.height / MenuUI.ScreenH;
+        return new Vector2(screen.x / s, (Screen.height - screen.y) / s);
+    }
+
+    void OnGUI()
+    {
+        if (PauseMenu.IsOpen || terrain == null) return;
+
+        MenuUI.Begin();
+        Rect bar = BarRect();
+        MenuUI.Panel(bar.width, bar.height, bar.center.y);
+
+        float x = bar.x + BarPad, y = bar.y + BarPad;
+        for (int i = 0; i < types.Count; i++)
+        {
+            string label = (i + 1) + "  " + types[i].name + "  " + types[i].width + "x" + types[i].depth;
+            if (MenuUI.ToolButton(new Rect(x, y, BtnW, BtnH), label, mode == Mode.Place && selected == i))
+            {
+                selected = i;
+                SetMode(Mode.Place);
+            }
+            x += BtnW + BtnGap;
+        }
+        if (MenuUI.ToolButton(new Rect(x, y, BtnW, BtnH), "X  Remove", mode == Mode.Remove))
+            SetMode(mode == Mode.Remove ? Mode.None : Mode.Remove);
+
+        float cx = MenuUI.ScreenW * 0.5f;
+        if (mode == Mode.Place)
+        {
+            BuildingType t = types[Mathf.Clamp(selected, 0, types.Count - 1)];
+            bool odd = (rotation & 1) == 1;
+            int rw = odd ? t.depth : t.width, rd = odd ? t.width : t.depth;
+            int clr = ClearanceOf(t);
+            MenuUI.Hint(new Rect(cx - 700, 20, 1400, 40),
+                t.name + "   " + rw + " x " + rd + " cells  (" + (rw * cellSize).ToString("0") + " x " + (rd * cellSize).ToString("0") +
+                " m)   free space around: " + clr + " cells (" + (clr * cellSize).ToString("0") + " m)", Color.white);
+            if (reason != null)
+                MenuUI.Hint(new Rect(cx - 700, 60, 1400, 40), reason, new Color(1f, 0.45f, 0.4f));
+            MenuUI.Hint(new Rect(cx - 700, bar.y - 50, 1400, 40),
+                "Click place    R rotate    Right-click / Esc stop    X remove", new Color(1f, 1f, 1f, 0.85f));
+        }
+        else if (mode == Mode.Remove)
+        {
+            MenuUI.Hint(new Rect(cx - 700, 20, 1400, 40), "Remove mode: click a building to remove it", Color.white);
+            MenuUI.Hint(new Rect(cx - 700, bar.y - 50, 1400, 40), "X / Esc / Right-click to stop", new Color(1f, 1f, 1f, 0.85f));
+        }
+        else
+        {
+            MenuUI.Hint(new Rect(cx - 700, bar.y - 50, 1400, 40), "B or 1-" + types.Count + " build    X remove", new Color(1f, 1f, 1f, 0.7f));
+        }
+        MenuUI.End();
+    }
+}
+
+===== FILE: Assets\Cityscape\Scripts\BuildingType.cs =====
+
+using UnityEngine;
+
+// One kind of building. Edit these in the Inspector on the BuildingSystem component,
+// or change the defaults at the top of BuildingSystem.cs.
+[System.Serializable]
+public class BuildingType
+{
+    public string name = "Building";
+    [Tooltip("Footprint width in grid cells. This is the building only, not parking or surroundings.")]
+    public int width = 6;
+    [Tooltip("Footprint depth in grid cells.")]
+    public int depth = 6;
+    [Tooltip("Height in metres.")]
+    public float height = 60f;
+    [Tooltip("Free space kept around the building, in cells. -1 = use the system default.")]
+    public int clearance = -1;
+    public Color color = Color.gray;
+
+    public BuildingType() { }
+
+    public BuildingType(string name, int width, int depth, float height, Color color, int clearance = -1)
+    {
+        this.name = name;
+        this.width = width;
+        this.depth = depth;
+        this.height = height;
+        this.color = color;
+        this.clearance = clearance;
+    }
+}
+
+===== FILE: Assets\Cityscape\Scripts\CityCamera.cs =====
+
+using UnityEngine;
+#if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
+using UnityEngine.InputSystem;
+#endif
+
+// City-builder camera.
+//   Move: W A S D or arrow keys        Rotate: Q / E, or hold right mouse and drag
+//   Zoom: mouse wheel                  Pan with mouse: hold left mouse (or middle) and drag the map
+//   Faster: hold Shift
+// The camera can never leave the map and can never go above maxHeight.
+public class CityCamera : MonoBehaviour
+{
+    public Terrain terrain;
+    public float mapSize = 14000f;
+    public float edgeMargin = 150f;
+    public float minDistance = 25f;
+    public float maxHeight = 1500f;
+    public float minPitch = 20f;
+    public float maxPitch = 80f;
+    // Movement follows the input with a tiny delay. Higher = snappier (about 1/smoothing seconds).
+    public float smoothing = 28f;
+    // Terrain detail while zoomed out. 1 = most detail (keeps rivers smooth), higher = faster.
+    public float terrainPixelError = 1f;
+
+    Vector3 target;       // where the camera wants to look
+    Vector3 shownTarget;  // where it actually looks (follows target with a tiny delay)
+    float yaw;
+    float pitch = 50f;
+    float distance = 1200f;
+    float desiredDistance = 1200f;
+    float shownFor;
+    Camera cam;
+    DistanceBlur blur;
+    readonly System.Collections.Generic.List<Transform> rivers = new System.Collections.Generic.List<Transform>();
+
+    void Start()
+    {
+        cam = GetComponent<Camera>();
+        if (terrain != null)
+            terrain.heightmapPixelError = terrainPixelError;
+
+        blur = GetComponent<DistanceBlur>();
+        if (blur == null)
+            blur = gameObject.AddComponent<DistanceBlur>(); // soft blur when zoomed out
+
+        // Rivers are flat water sheets. When zoomed out the terrain mesh gets simplified and
+        // can poke through them, so Apply() lifts them a little with distance.
+        var water = GameObject.Find("Water");
+        if (water != null)
+            foreach (Transform child in water.transform)
+                if (child.name.StartsWith("River"))
+                    rivers.Add(child);
+
+        var building = FindFirstObjectByType<BuildingSystem>();
+        if (building == null)
+            building = gameObject.AddComponent<BuildingSystem>(); // B / 1-3 to place buildings
+        building.terrain = terrain;
+        building.cam = cam;
+
+        if (GetComponent<PauseMenu>() == null)
+            gameObject.AddComponent<PauseMenu>(); // Esc opens the in-game menu
+
+        target = new Vector3(0f, Ground(0f, 0f), 0f);
+        shownTarget = target;
+        Apply(0f);
+    }
+
+    void LateUpdate()
+    {
+        float dt = Time.unscaledDeltaTime;
+        if (PauseMenu.IsOpen)
+        {
+            Apply(dt); // keep easing, but ignore the keyboard and mouse while the menu is open
+            return;
+        }
+        Vector2 move; float turn; float scroll; bool orbit; bool drag; bool fast; Vector2 mouse; Vector2 pixels;
+        ReadInput(out move, out turn, out scroll, out orbit, out drag, out fast, out mouse, out pixels);
+
+        if (orbit)
+        {
+            yaw += mouse.x * 0.25f;
+            pitch -= mouse.y * 0.25f;
+        }
+        yaw += turn * 90f * dt;
+        pitch = Mathf.Clamp(pitch, minPitch, maxPitch);
+
+        Quaternion flat = Quaternion.Euler(0f, yaw, 0f);
+        Vector3 forward = flat * Vector3.forward;
+        Vector3 right = flat * Vector3.right;
+        float speed = distance * 0.9f * (fast ? 3f : 1f);
+        target += (forward * move.y + right * move.x) * speed * dt;
+        if (drag)
+        {
+            // Grab the map: it follows the cursor, whatever the zoom level.
+            float fov = cam != null ? cam.fieldOfView : 60f;
+            float perPixel = 2f * distance * Mathf.Tan(fov * 0.5f * Mathf.Deg2Rad) / Mathf.Max(Screen.height, 1);
+            float tilt = Mathf.Max(Mathf.Sin(pitch * Mathf.Deg2Rad), 0.35f);
+            target -= (right * pixels.x + forward * pixels.y / tilt) * perPixel * GameSettings.PanSensitivity;
+        }
+
+        if (Mathf.Abs(scroll) > 0.01f)
+            desiredDistance *= 1f - Mathf.Sign(scroll) * 0.15f;
+
+        Apply(dt);
+    }
+
+    void Apply(float dt)
+    {
+        float half = mapSize * 0.5f - edgeMargin;
+        target.x = Mathf.Clamp(target.x, -half, half);
+        target.z = Mathf.Clamp(target.z, -half, half);
+
+        // Ease toward the wanted position: a very short delay, frame-rate independent.
+        shownTarget = dt <= 0f ? target : Vector3.Lerp(shownTarget, target, 1f - Mathf.Exp(-smoothing * dt));
+        shownTarget.y = Ground(shownTarget.x, shownTarget.z);
+
+        // The height limit: the camera may never be more than maxHeight above the ground.
+        float maxDistance = maxHeight / Mathf.Sin(pitch * Mathf.Deg2Rad);
+        desiredDistance = Mathf.Clamp(desiredDistance, minDistance, maxDistance);
+        distance = dt <= 0f ? desiredDistance : Mathf.Lerp(distance, desiredDistance, 1f - Mathf.Exp(-14f * dt));
+        distance = Mathf.Clamp(distance, minDistance, maxDistance);
+
+        Quaternion look = Quaternion.Euler(pitch, yaw, 0f);
+        Vector3 eye = shownTarget - look * Vector3.forward * distance;
+
+        // Stay inside the map and above the ground.
+        float inner = mapSize * 0.5f - edgeMargin * 0.5f;
+        eye.x = Mathf.Clamp(eye.x, -inner, inner);
+        eye.z = Mathf.Clamp(eye.z, -inner, inner);
+        eye.y = Mathf.Max(eye.y, Ground(eye.x, eye.z) + 8f);
+
+        transform.SetPositionAndRotation(eye, look);
+
+        // Far from the ground, push the near plane out. This keeps depth precision high,
+        // so water and ground do not flicker against each other when zoomed out.
+        if (blur != null)
+            blur.focus = distance;
+
+        // Terrain simplification error grows with distance (about 1.1 m per 1000 m per pixel of error).
+        float lift = Mathf.Max(distance - 150f, 0f) * 0.0011f * terrainPixelError * 2f;
+        for (int i = 0; i < rivers.Count; i++)
+            if (rivers[i] != null)
+                rivers[i].localPosition = new Vector3(0f, lift, 0f);
+
+        if (cam != null)
+            cam.nearClipPlane = Mathf.Clamp(distance * 0.03f, 2f, 80f);
+    }
+
+    float Ground(float x, float z)
+    {
+        if (terrain == null)
+            return 0f;
+        return terrain.SampleHeight(new Vector3(x, 0f, z)) + terrain.transform.position.y;
+    }
+
+    void OnGUI()
+    {
+        shownFor += Time.unscaledDeltaTime;
+        if (shownFor < 15f && !PauseMenu.IsOpen)
+            GUI.Label(new Rect(12, 10, 700, 50),
+                "WASD move   Q/E rotate   Mouse wheel zoom   Left mouse drag move map   Right mouse drag orbit   Shift fast   B build   Esc menu");
+    }
+
+#if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
+    static void ReadInput(out Vector2 move, out float turn, out float scroll, out bool orbit, out bool drag, out bool fast, out Vector2 mouse, out Vector2 pixels)
+    {
+        move = Vector2.zero; turn = 0f; scroll = 0f; orbit = false; drag = false; fast = false; mouse = Vector2.zero; pixels = Vector2.zero;
+        var k = Keyboard.current;
+        if (k != null)
+        {
+            move.x = (k.dKey.isPressed || k.rightArrowKey.isPressed ? 1f : 0f) - (k.aKey.isPressed || k.leftArrowKey.isPressed ? 1f : 0f);
+            move.y = (k.wKey.isPressed || k.upArrowKey.isPressed ? 1f : 0f) - (k.sKey.isPressed || k.downArrowKey.isPressed ? 1f : 0f);
+            turn = (k.eKey.isPressed ? 1f : 0f) - (k.qKey.isPressed ? 1f : 0f);
+            fast = k.leftShiftKey.isPressed;
+        }
+        var m = Mouse.current;
+        if (m != null)
+        {
+            scroll = m.scroll.ReadValue().y;
+            orbit = m.rightButton.isPressed;
+            drag = m.leftButton.isPressed || m.middleButton.isPressed;
+            pixels = m.delta.ReadValue();
+            mouse = pixels * 0.1f;
+        }
+    }
+#else
+    static void ReadInput(out Vector2 move, out float turn, out float scroll, out bool orbit, out bool drag, out bool fast, out Vector2 mouse, out Vector2 pixels)
+    {
+        move = new Vector2(Input.GetAxisRaw("Horizontal"), Input.GetAxisRaw("Vertical"));
+        turn = (Input.GetKey(KeyCode.E) ? 1f : 0f) - (Input.GetKey(KeyCode.Q) ? 1f : 0f);
+        scroll = Input.mouseScrollDelta.y;
+        orbit = Input.GetMouseButton(1);
+        drag = Input.GetMouseButton(0) || Input.GetMouseButton(2);
+        fast = Input.GetKey(KeyCode.LeftShift);
+        mouse = new Vector2(Input.GetAxis("Mouse X"), Input.GetAxis("Mouse Y")) * 4f;
+        pixels = new Vector2(Input.GetAxisRaw("Mouse X"), Input.GetAxisRaw("Mouse Y"));
+    }
+#endif
+}
+
+===== FILE: Assets\Cityscape\Scripts\DistanceBlur.cs =====
+
+using UnityEngine;
+using UnityEngine.Rendering;
+#if UNITY_RENDER_PIPELINE_UNIVERSAL
+using UnityEngine.Rendering.Universal;
+#endif
+
+// Soft distance blur: the farther the camera is zoomed out, the more the far parts of the
+// world are softened (like a distant-horizon haze). Nothing is hidden, and when you are zoomed
+// in the effect switches itself off, so it costs nothing there.
+//   URP:      drives URP's own Depth of Field (Gaussian mode) through a global Volume it creates.
+//   Built-in: uses the CityscapeDistanceBlur shader.
+// CityCamera adds this automatically and sets `focus` every frame.
+[RequireComponent(typeof(Camera))]
+public class DistanceBlur : MonoBehaviour
+{
+    public float focus = 1000f;          // distance from the camera that stays sharp (set by CityCamera)
+    public float zoomStart = 300f;       // blur starts fading in at this camera distance...
+    public float zoomFull = 1400f;       // ...and is at full strength here
+
+    [Header("URP")]
+    [Range(0.1f, 1.5f)] public float urpMaxRadius = 1.5f; // 1.5 is the most URP's Gaussian blur allows
+    public float startFactor = 0.9f;     // blur begins at focus * this
+    public float endFactor = 2.5f;       // full blur at focus * this
+
+    [Header("Built-in pipeline")]
+    public float maxBlurPixels = 5f;
+    [Range(0f, 1f)] public float baseSoftness = 0.3f;
+
+    float Zoom() { return Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(zoomStart, zoomFull, focus)); }
+
+#if UNITY_RENDER_PIPELINE_UNIVERSAL
+    Volume volume;
+    VolumeProfile profile;
+    DepthOfField dof;
+
+    void OnEnable()
+    {
+        GetComponent<Camera>().GetUniversalAdditionalCameraData().renderPostProcessing = true;
+
+        profile = ScriptableObject.CreateInstance<VolumeProfile>();
+        profile.hideFlags = HideFlags.HideAndDontSave;
+        dof = profile.Add<DepthOfField>(true);
+        dof.mode.Override(DepthOfFieldMode.Gaussian);
+        dof.gaussianMaxRadius.Override(urpMaxRadius);
+        dof.highQualitySampling.Override(false);
+
+        var go = new GameObject("Distance Blur Volume");
+        go.hideFlags = HideFlags.HideAndDontSave;
+        volume = go.AddComponent<Volume>();
+        volume.isGlobal = true;
+        volume.priority = 100f;
+        volume.sharedProfile = profile;
+        volume.weight = 0f;
+    }
+
+    void OnDisable()
+    {
+        if (volume != null) DestroyImmediate(volume.gameObject);
+        if (profile != null) DestroyImmediate(profile);
+    }
+
+    void LateUpdate()
+    {
+        if (volume == null || dof == null)
+            return;
+        float zoom = Zoom();
+        volume.enabled = zoom > 0.01f;
+        volume.weight = zoom;
+        dof.gaussianStart.Override(focus * startFactor);
+        dof.gaussianEnd.Override(focus * endFactor);
+        dof.gaussianMaxRadius.Override(urpMaxRadius);
+    }
+#else
+    Material material;
+    static readonly int Params = Shader.PropertyToID("_BlurParams");
+
+    void OnEnable()
+    {
+        GetComponent<Camera>().depthTextureMode |= DepthTextureMode.Depth;
+        var shader = Resources.Load<Shader>("CityscapeDistanceBlur");
+        if (shader != null && shader.isSupported)
+            material = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+    }
+
+    void OnDisable()
+    {
+        if (material != null)
+            DestroyImmediate(material);
+    }
+
+    void OnRenderImage(RenderTexture src, RenderTexture dst)
+    {
+        float zoom = Zoom();
+        if (material == null || zoom <= 0.01f || GraphicsSettings.currentRenderPipeline != null)
+        {
+            Graphics.Blit(src, dst);
+            return;
+        }
+        float screenScale = Screen.height / 1080f;
+        material.SetVector(Params, new Vector4(focus * 1.3f, focus * 3f, maxBlurPixels * zoom * screenScale, baseSoftness));
+        Graphics.Blit(src, dst, material);
+    }
+#endif
+}
+
+===== FILE: Assets\Cityscape\Scripts\GameInput.cs =====
+
+using UnityEngine;
+#if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
+using UnityEngine.InputSystem;
+#endif
+
+// One place that reads the keys and mouse buttons the building system needs,
+// so it works with both the old and the new Input System.
+public static class GameInput
+{
+#if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
+    public static Vector2 MousePosition { get { return Mouse.current != null ? Mouse.current.position.ReadValue() : Vector2.zero; } }
+    public static bool LeftPressed() { return Mouse.current != null && Mouse.current.leftButton.wasPressedThisFrame; }
+    public static bool LeftReleased() { return Mouse.current != null && Mouse.current.leftButton.wasReleasedThisFrame; }
+    public static bool RightPressed() { return Mouse.current != null && Mouse.current.rightButton.wasPressedThisFrame; }
+    public static bool RightReleased() { return Mouse.current != null && Mouse.current.rightButton.wasReleasedThisFrame; }
+
+    public static int NumberKey()
+    {
+        var k = Keyboard.current;
+        if (k == null) return 0;
+        for (int i = 0; i < 9; i++)
+            if (k[(Key)((int)Key.Digit1 + i)].wasPressedThisFrame)
+                return i + 1;
+        return 0;
+    }
+
+    public static bool BuildPressed() { return Keyboard.current != null && Keyboard.current.bKey.wasPressedThisFrame; }
+    public static bool RemovePressed() { return Keyboard.current != null && Keyboard.current.xKey.wasPressedThisFrame; }
+    public static bool RotatePressed() { return Keyboard.current != null && Keyboard.current.rKey.wasPressedThisFrame; }
+    public static bool EscapePressed() { return Keyboard.current != null && Keyboard.current.escapeKey.wasPressedThisFrame; }
+#else
+    public static Vector2 MousePosition { get { return Input.mousePosition; } }
+    public static bool LeftPressed() { return Input.GetMouseButtonDown(0); }
+    public static bool LeftReleased() { return Input.GetMouseButtonUp(0); }
+    public static bool RightPressed() { return Input.GetMouseButtonDown(1); }
+    public static bool RightReleased() { return Input.GetMouseButtonUp(1); }
+
+    public static int NumberKey()
+    {
+        for (int i = 0; i < 9; i++)
+            if (Input.GetKeyDown(KeyCode.Alpha1 + i))
+                return i + 1;
+        return 0;
+    }
+
+    public static bool BuildPressed() { return Input.GetKeyDown(KeyCode.B); }
+    public static bool RemovePressed() { return Input.GetKeyDown(KeyCode.X); }
+    public static bool RotatePressed() { return Input.GetKeyDown(KeyCode.R); }
+    public static bool EscapePressed() { return Input.GetKeyDown(KeyCode.Escape); }
+#endif
+}
+
+===== FILE: Assets\Cityscape\Scripts\GameSettings.cs =====
+
+using UnityEngine;
+
+// Player settings, saved between sessions (PlayerPrefs).
+public static class GameSettings
+{
+    const string PanKey = "Cityscape.PanSensitivity";
+
+    public const float DefaultPan = 3f;   // 3x the original drag speed
+    public const float MinPan = 0.5f;
+    public const float MaxPan = 10f;
+
+    static float pan = -1f;
+
+    // How far the map moves when you drag with the left mouse button. 1 = map follows cursor 1:1.
+    public static float PanSensitivity
+    {
+        get
+        {
+            if (pan < 0f)
+                pan = Mathf.Clamp(PlayerPrefs.GetFloat(PanKey, DefaultPan), MinPan, MaxPan);
+            return pan;
+        }
+        set
+        {
+            pan = Mathf.Clamp(value, MinPan, MaxPan);
+            PlayerPrefs.SetFloat(PanKey, pan);
+        }
+    }
+
+    public static void Save() { PlayerPrefs.Save(); }
+}
+
+===== FILE: Assets\Cityscape\Scripts\MainMenu.cs =====
+
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+// The main menu: Play, Options, Quit. Lives in Assets/Cityscape/Scenes/MainMenu.unity.
+public class MainMenu : MonoBehaviour
+{
+    public string gameScene = "Terrain";
+    bool options;
+
+    void Start() { Time.timeScale = 1f; }
+
+    void OnGUI()
+    {
+        MenuUI.Begin();
+        MenuUI.Title("CITYSCAPE", 170);
+
+        if (options)
+        {
+            if (MenuUI.OptionsPanel(640))
+                options = false;
+        }
+        else
+        {
+            const float w = 460, h = 90, gap = 24;
+            float x = (MenuUI.ScreenW - w) * 0.5f;
+            float y = 420;
+            if (MenuUI.Button(new Rect(x, y, w, h), "Play"))
+                SceneManager.LoadScene(gameScene);
+            if (MenuUI.Button(new Rect(x, y + (h + gap), w, h), "Options"))
+                options = true;
+            if (MenuUI.Button(new Rect(x, y + (h + gap) * 2, w, h), "Quit"))
+                MenuUI.QuitGame();
+        }
+        MenuUI.End();
+    }
+}
+
+===== FILE: Assets\Cityscape\Scripts\MenuUI.cs =====
+
+using UnityEngine;
+
+// Shared look and pieces for the main menu and the in-game menu (drawn with OnGUI, so it
+// works with both the old and the new Input System and needs no extra setup).
+// Everything is laid out for a 1080 pixel tall screen and scaled to the real window.
+public static class MenuUI
+{
+    public const float ScreenH = 1080f;
+
+    static GUIStyle titleStyle, buttonStyle, labelStyle, valueStyle, toolStyle, toolSelectedStyle, hintStyle;
+    static Texture2D panelTex, dimTex, btnNormal, btnHover, btnActive, btnSelected;
+    static Matrix4x4 savedMatrix;
+
+    public static float ScreenW { get { return Screen.width / (Screen.height / ScreenH); } }
+
+    static Texture2D Tex(Color c)
+    {
+        var t = new Texture2D(1, 1);
+        t.SetPixel(0, 0, c);
+        t.Apply();
+        t.hideFlags = HideFlags.HideAndDontSave;
+        return t;
+    }
+
+    static void Init()
+    {
+        panelTex = Tex(new Color(0.08f, 0.10f, 0.14f, 0.94f));
+        dimTex = Tex(new Color(0f, 0f, 0f, 0.55f));
+        btnNormal = Tex(new Color(0.18f, 0.24f, 0.32f, 1f));
+        btnHover = Tex(new Color(0.26f, 0.38f, 0.52f, 1f));
+        btnActive = Tex(new Color(0.14f, 0.20f, 0.28f, 1f));
+
+        titleStyle = new GUIStyle(GUI.skin.label) { fontSize = 84, fontStyle = FontStyle.Bold, alignment = TextAnchor.MiddleCenter };
+        titleStyle.normal.textColor = Color.white;
+
+        labelStyle = new GUIStyle(GUI.skin.label) { fontSize = 30, alignment = TextAnchor.MiddleLeft };
+        labelStyle.normal.textColor = new Color(0.85f, 0.9f, 0.95f);
+
+        valueStyle = new GUIStyle(labelStyle) { alignment = TextAnchor.MiddleRight, fontStyle = FontStyle.Bold };
+
+        buttonStyle = new GUIStyle(GUI.skin.button) { fontSize = 34, alignment = TextAnchor.MiddleCenter };
+        buttonStyle.normal.background = btnNormal;
+        buttonStyle.hover.background = btnHover;
+        buttonStyle.active.background = btnActive;
+        buttonStyle.focused.background = btnNormal;
+        buttonStyle.normal.textColor = Color.white;
+        buttonStyle.hover.textColor = Color.white;
+        buttonStyle.active.textColor = Color.white;
+        buttonStyle.focused.textColor = Color.white;
+        buttonStyle.border = new RectOffset(0, 0, 0, 0);
+
+        btnSelected = Tex(new Color(0.18f, 0.52f, 0.34f, 1f));
+        toolStyle = new GUIStyle(buttonStyle) { fontSize = 24 };
+        toolSelectedStyle = new GUIStyle(toolStyle);
+        toolSelectedStyle.normal.background = btnSelected;
+        toolSelectedStyle.hover.background = btnSelected;
+        toolSelectedStyle.focused.background = btnSelected;
+
+        hintStyle = new GUIStyle(GUI.skin.label) { fontSize = 28, alignment = TextAnchor.MiddleCenter };
+    }
+
+    public static void Begin()
+    {
+        if (buttonStyle == null || btnNormal == null)
+            Init();
+        savedMatrix = GUI.matrix;
+        float s = Screen.height / ScreenH;
+        GUI.matrix = Matrix4x4.Scale(new Vector3(s, s, 1f));
+    }
+
+    public static void End() { GUI.matrix = savedMatrix; }
+
+    public static void Dim() { GUI.DrawTexture(new Rect(0, 0, ScreenW, ScreenH), dimTex); }
+
+    public static void Title(string text, float y)
+    {
+        GUI.Label(new Rect(0, y, ScreenW, 120), text, titleStyle);
+    }
+
+    // A centred panel. Returns its rectangle.
+    public static Rect Panel(float width, float height, float centerY)
+    {
+        var r = new Rect((ScreenW - width) * 0.5f, centerY - height * 0.5f, width, height);
+        GUI.DrawTexture(r, panelTex);
+        return r;
+    }
+
+    public static bool Button(Rect r, string text) { return GUI.Button(r, text, buttonStyle); }
+
+    // Smaller button for toolbars; `selected` draws it in green.
+    public static bool ToolButton(Rect r, string text, bool selected)
+    {
+        return GUI.Button(r, text, selected ? toolSelectedStyle : toolStyle);
+    }
+
+    // Centred text with a shadow, readable over the map.
+    public static void Hint(Rect r, string text, Color color)
+    {
+        hintStyle.normal.textColor = new Color(0f, 0f, 0f, 0.8f);
+        GUI.Label(new Rect(r.x + 2, r.y + 2, r.width, r.height), text, hintStyle);
+        hintStyle.normal.textColor = color;
+        GUI.Label(r, text, hintStyle);
+    }
+
+    // The options page. Returns true when "Back" is pressed.
+    public static bool OptionsPanel(float centerY)
+    {
+        Rect p = Panel(900, 420, centerY);
+        float x = p.x + 50, w = p.width - 100;
+
+        GUI.Label(new Rect(x, p.y + 30, w, 50), "OPTIONS", labelStyle);
+
+        GUI.Label(new Rect(x, p.y + 110, w * 0.7f, 44), "Map drag sensitivity (left mouse)", labelStyle);
+        GUI.Label(new Rect(x + w * 0.7f, p.y + 110, w * 0.3f, 44), GameSettings.PanSensitivity.ToString("0.0") + "x", valueStyle);
+
+        float v = GUI.HorizontalSlider(new Rect(x, p.y + 175, w, 30), GameSettings.PanSensitivity,
+            GameSettings.MinPan, GameSettings.MaxPan);
+        if (!Mathf.Approximately(v, GameSettings.PanSensitivity))
+            GameSettings.PanSensitivity = Mathf.Round(v * 10f) / 10f;
+
+        if (Button(new Rect(x, p.y + 270, w * 0.48f, 70), "Reset"))
+            GameSettings.PanSensitivity = GameSettings.DefaultPan;
+
+        if (Button(new Rect(x + w * 0.52f, p.y + 270, w * 0.48f, 70), "Back"))
+        {
+            GameSettings.Save();
+            return true;
+        }
+        return false;
+    }
+
+    public static void QuitGame()
+    {
+        GameSettings.Save();
+#if UNITY_EDITOR
+        UnityEditor.EditorApplication.isPlaying = false;
+#else
+        Application.Quit();
+#endif
+    }
+}
+
+===== FILE: Assets\Cityscape\Scripts\PauseMenu.cs =====
+
+using UnityEngine;
+using UnityEngine.SceneManagement;
+#if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
+using UnityEngine.InputSystem;
+#endif
+
+// In-game menu. Press Esc to open or close it: Resume, Options, Main Menu, Quit.
+// CityCamera adds this automatically, so existing scenes need no changes.
+public class PauseMenu : MonoBehaviour
+{
+    public static bool IsOpen { get; private set; }
+
+    public string menuScene = "MainMenu";
+    bool options;
+
+    void Update()
+    {
+        if (EscapePressed())
+        {
+            // While placing a building, Esc stops placing instead of opening the menu.
+            if (!IsOpen && (BuildingSystem.ModeActive || BuildingSystem.EscapeHandledFrame == Time.frameCount))
+                return;
+            if (IsOpen && options) options = false;
+            else Toggle(!IsOpen);
+        }
+    }
+
+    void Toggle(bool open)
+    {
+        IsOpen = open;
+        options = false;
+        Time.timeScale = open ? 0f : 1f;
+        if (!open) GameSettings.Save();
+    }
+
+    void OnDestroy()
+    {
+        IsOpen = false;
+        Time.timeScale = 1f;
+    }
+
+    void OnGUI()
+    {
+        if (!IsOpen)
+            return;
+
+        MenuUI.Begin();
+        MenuUI.Dim();
+        MenuUI.Title("PAUSED", 170);
+
+        if (options)
+        {
+            if (MenuUI.OptionsPanel(640))
+                options = false;
+        }
+        else
+        {
+            const float w = 460, h = 80, gap = 20;
+            float x = (MenuUI.ScreenW - w) * 0.5f;
+            float y = 380;
+            if (MenuUI.Button(new Rect(x, y, w, h), "Resume"))
+                Toggle(false);
+            if (MenuUI.Button(new Rect(x, y + (h + gap), w, h), "Options"))
+                options = true;
+            if (MenuUI.Button(new Rect(x, y + (h + gap) * 2, w, h), "Main menu"))
+            {
+                Toggle(false);
+                SceneManager.LoadScene(menuScene);
+            }
+            if (MenuUI.Button(new Rect(x, y + (h + gap) * 3, w, h), "Quit"))
+                MenuUI.QuitGame();
+        }
+        MenuUI.End();
+    }
+
+    static bool EscapePressed()
+    {
+#if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
+        return Keyboard.current != null && Keyboard.current.escapeKey.wasPressedThisFrame;
+#else
+        return Input.GetKeyDown(KeyCode.Escape);
+#endif
+    }
+}
+
+===== FILE: Assets\Cityscape\Scripts\PlacedBuilding.cs =====
+
+using UnityEngine;
+
+// Data about a building that has been placed. The road system will use the entrance
+// (frontCenter / frontDirection) to connect buildings to roads.
+public class PlacedBuilding : MonoBehaviour
+{
+    public BuildingType type;
+
+    // Footprint in grid cells: from (cellX, cellZ) to (cellX + width, cellZ + depth), already rotated.
+    public int cellX, cellZ, width, depth;
+    public int clearance;     // free cells around the footprint
+    public int rotation;      // 0..3, quarter turns clockwise
+    public float cellSize;
+
+    public Vector3 frontDirection;  // world direction the entrance faces
+    public Vector3 frontCenter;     // world point at the middle of the entrance side
+
+    [HideInInspector] public Renderer blockRenderer;
+    [HideInInspector] public Color baseColor;
+
+    public Bounds FootprintBounds()
+    {
+        Vector3 size = new Vector3(width * cellSize, 1f, depth * cellSize);
+        Vector3 center = new Vector3((cellX + width * 0.5f) * cellSize, transform.position.y, (cellZ + depth * 0.5f) * cellSize);
+        return new Bounds(center, size);
+    }
+}

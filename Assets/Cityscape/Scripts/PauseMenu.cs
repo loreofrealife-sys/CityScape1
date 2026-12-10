@@ -17,8 +17,8 @@ public class PauseMenu : MonoBehaviour
     {
         if (EscapePressed())
         {
-            // While placing a building, Esc stops placing instead of opening the menu.
-            if (!IsOpen && (BuildingSystem.ModeActive || BuildingSystem.EscapeHandledFrame == Time.frameCount))
+            // While placing a building or drawing a road, Esc stops that instead of opening the menu.
+            if (!IsOpen && (BuildingSystem.ModeActive || RoadSystem.ModeActive || BuildingSystem.EscapeHandledFrame == Time.frameCount))
                 return;
             if (IsOpen && options) options = false;
             else Toggle(!IsOpen);

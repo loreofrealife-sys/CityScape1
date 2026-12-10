@@ -57,6 +57,9 @@ public class CityCamera : MonoBehaviour
         building.terrain = terrain;
         building.cam = cam;
 
+        if (GetComponent<RoadSystem>() == null)
+            gameObject.AddComponent<RoadSystem>(); // T = road mode
+
         if (GetComponent<PauseMenu>() == null)
             gameObject.AddComponent<PauseMenu>(); // Esc opens the in-game menu
 
@@ -157,8 +160,8 @@ public class CityCamera : MonoBehaviour
     {
         shownFor += Time.unscaledDeltaTime;
         if (shownFor < 15f && !PauseMenu.IsOpen)
-            GUI.Label(new Rect(12, 10, 700, 50),
-                "WASD move   Q/E rotate   Mouse wheel zoom   Left mouse drag move map   Right mouse drag orbit   Shift fast   B build   Esc menu");
+            GUI.Label(new Rect(12, 10, 900, 50),
+                "WASD move   Q/E rotate   Mouse wheel zoom   Left mouse drag move map   Right mouse drag orbit   Shift fast   B build   T roads   Esc menu");
     }
 
 #if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER

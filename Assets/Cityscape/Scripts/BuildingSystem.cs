@@ -7,6 +7,7 @@ using UnityEngine.Rendering;
 //   B or 1-9   start placing (1-9 picks the building type)      R   rotate a quarter turn
 //   Left click place (a short click; dragging still moves the map)
 //   Right click / Esc  stop placing                             X   remove mode: click a building
+//   T          road mode (see RoadSystem). While road mode is on, this component ignores its keys and clicks.
 //
 // The grid is made of square cells (cellSize metres). A building's footprint (for example 6 x 6 cells)
 // is the building ONLY. Around it a "clearance" of free cells is kept (default 2) where you add
@@ -15,6 +16,8 @@ using UnityEngine.Rendering;
 //     green / red cells  = the building (green = can build, red = cannot)
 //     yellow cells       = clearance that stays free
 //     faint red cells    = space reserved around buildings that already exist
+// Roads and buildings keep apart: no road may touch a building's footprint or clearance, and a
+// building cannot be placed so that its footprint or clearance touches a road.
 //
 // CityCamera adds this component automatically. To change the parameters in the Inspector, add the
 // component to the camera yourself (Add Component > Building System) and edit it there.
@@ -141,6 +144,14 @@ public class BuildingSystem : MonoBehaviour
         if (cam == null || terrain == null) return;
         if (PauseMenu.IsOpen) { HideOverlay(); return; }
 
+        // While road mode is on, building keys and clicks are ignored.
+        if (RoadSystem.ModeActive)
+        {
+            if (mode != Mode.None) SetMode(Mode.None);
+            HideOverlay();
+            return;
+        }
+
         int n = GameInput.NumberKey();
         if (n >= 1 && n <= types.Count) { selected = n - 1; SetMode(Mode.Place); }
         if (GameInput.BuildPressed()) SetMode(mode == Mode.Place ? Mode.None : Mode.Place);
@@ -153,7 +164,7 @@ public class BuildingSystem : MonoBehaviour
         }
 
         Vector2 mp = GameInput.MousePosition;
-        bool overBar = BarRect().Contains(ToVirtual(mp));
+        bool overBar = BarRect().Contains(ToVirtual(mp)) || RoadSystem.OverUI(mp);
 
         // A short press-and-release is a click; moving the mouse in between makes it a drag (map pan / orbit).
         if (GameInput.LeftPressed()) { leftOnMap = !overBar; leftStart = mp; }
@@ -212,6 +223,7 @@ public class BuildingSystem : MonoBehaviour
 
     void SetMode(Mode m)
     {
+        if (m != Mode.None) RoadSystem.Close();   // building and road mode never run together
         mode = m;
         ModeActive = m != Mode.None;
         dirty = true;
@@ -261,7 +273,8 @@ public class BuildingSystem : MonoBehaviour
 
     // Finds where a ray meets the terrain surface, by stepping along it and then narrowing in.
     // (Done by height instead of with a collider, so it works even if the Terrain Physics module is off.)
-    bool GroundRay(Ray ray, out Vector3 point)
+    // Public so RoadSystem can reuse it.
+    public bool GroundRay(Ray ray, out Vector3 point)
     {
         point = Vector3.zero;
         float t = 0f, prevT = 0f, step = 4f;
@@ -289,7 +302,7 @@ public class BuildingSystem : MonoBehaviour
 
     int ClearanceOf(BuildingType t) { return t.clearance >= 0 ? t.clearance : defaultClearance; }
 
-    float Ground(float x, float z)
+    public float Ground(float x, float z)
     {
         return terrain.SampleHeight(new Vector3(x, 0f, z)) + terrain.transform.position.y;
     }
@@ -326,6 +339,11 @@ public class BuildingSystem : MonoBehaviour
         if (maxH - minH > Mathf.Tan(maxSlopeDegrees * Mathf.Deg2Rad) * longestSide)
             return "Ground is too steep";
 
+        // Roads: the footprint and its clearance must stay clear of every road.
+        // (To keep only the footprint clear, pass curX, curZ, curW, curD instead.)
+        if (RoadGraph.OverlapsCells(curX - curClr, curZ - curClr, curW + curClr * 2, curD + curClr * 2, c))
+            return "Too close to a road";
+
         foreach (var b in All)
         {
             int gap = Mathf.Max(curClr, b.clearance);
@@ -336,7 +354,8 @@ public class BuildingSystem : MonoBehaviour
         return null;
     }
 
-    bool IsWater(float x, float z, float groundHeight)
+    // Public so RoadSystem can reuse it.
+    public bool IsWater(float x, float z, float groundHeight)
     {
         var ray = new Ray(new Vector3(x, 5000f, z), Vector3.down);
         RaycastHit hit;
@@ -578,7 +597,8 @@ public class BuildingSystem : MonoBehaviour
 
     // ---------- Bar and text (OnGUI) ----------
 
-    Rect BarRect()
+    // Public so RoadSystem can put its toolbar right above this one.
+    public Rect BarRect()
     {
         float w = (types.Count + 1) * (BtnW + BtnGap) - BtnGap + BarPad * 2f;
         float h = BtnH + BarPad * 2f;
@@ -633,9 +653,9 @@ public class BuildingSystem : MonoBehaviour
             MenuUI.Hint(new Rect(cx - 700, 20, 1400, 40), "Remove mode: click a building to remove it", Color.white);
             MenuUI.Hint(new Rect(cx - 700, bar.y - 50, 1400, 40), "X / Esc / Right-click to stop", new Color(1f, 1f, 1f, 0.85f));
         }
-        else
+        else if (!RoadSystem.ModeActive)
         {
-            MenuUI.Hint(new Rect(cx - 700, bar.y - 50, 1400, 40), "B or 1-" + types.Count + " build    X remove", new Color(1f, 1f, 1f, 0.7f));
+            MenuUI.Hint(new Rect(cx - 700, bar.y - 50, 1400, 40), "B or 1-" + types.Count + " build    X remove    T roads", new Color(1f, 1f, 1f, 0.7f));
         }
         MenuUI.End();
     }

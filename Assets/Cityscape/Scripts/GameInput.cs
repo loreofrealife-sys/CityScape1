@@ -3,7 +3,7 @@ using UnityEngine;
 using UnityEngine.InputSystem;
 #endif
 
-// One place that reads the keys and mouse buttons the building system needs,
+// One place that reads the keys and mouse buttons the building and road systems need,
 // so it works with both the old and the new Input System.
 public static class GameInput
 {
@@ -28,6 +28,16 @@ public static class GameInput
     public static bool RemovePressed() { return Keyboard.current != null && Keyboard.current.xKey.wasPressedThisFrame; }
     public static bool RotatePressed() { return Keyboard.current != null && Keyboard.current.rKey.wasPressedThisFrame; }
     public static bool EscapePressed() { return Keyboard.current != null && Keyboard.current.escapeKey.wasPressedThisFrame; }
+
+    // Road system keys
+    public static bool RoadPressed() { return Keyboard.current != null && Keyboard.current.tKey.wasPressedThisFrame; }
+    public static bool TabPressed() { return Keyboard.current != null && Keyboard.current.tabKey.wasPressedThisFrame; }
+    public static bool GridPressed() { return Keyboard.current != null && Keyboard.current.gKey.wasPressedThisFrame; }
+
+    static bool Ctrl() { var k = Keyboard.current; return k != null && (k.leftCtrlKey.isPressed || k.rightCtrlKey.isPressed); }
+    static bool Shift() { var k = Keyboard.current; return k != null && (k.leftShiftKey.isPressed || k.rightShiftKey.isPressed); }
+    public static bool UndoPressed() { return Ctrl() && !Shift() && Keyboard.current.zKey.wasPressedThisFrame; }
+    public static bool RedoPressed() { return Ctrl() && (Keyboard.current.yKey.wasPressedThisFrame || (Shift() && Keyboard.current.zKey.wasPressedThisFrame)); }
 #else
     public static Vector2 MousePosition { get { return Input.mousePosition; } }
     public static bool LeftPressed() { return Input.GetMouseButtonDown(0); }
@@ -47,5 +57,15 @@ public static class GameInput
     public static bool RemovePressed() { return Input.GetKeyDown(KeyCode.X); }
     public static bool RotatePressed() { return Input.GetKeyDown(KeyCode.R); }
     public static bool EscapePressed() { return Input.GetKeyDown(KeyCode.Escape); }
+
+    // Road system keys
+    public static bool RoadPressed() { return Input.GetKeyDown(KeyCode.T); }
+    public static bool TabPressed() { return Input.GetKeyDown(KeyCode.Tab); }
+    public static bool GridPressed() { return Input.GetKeyDown(KeyCode.G); }
+
+    static bool Ctrl() { return Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl); }
+    static bool Shift() { return Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift); }
+    public static bool UndoPressed() { return Ctrl() && !Shift() && Input.GetKeyDown(KeyCode.Z); }
+    public static bool RedoPressed() { return Ctrl() && (Input.GetKeyDown(KeyCode.Y) || (Shift() && Input.GetKeyDown(KeyCode.Z))); }
 #endif
 }

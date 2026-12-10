@@ -1007,6 +1007,50 @@ Shader "Hidden/Cityscape/DistanceBlur"
     Fallback Off
 }
 
+===== FILE: Assets\Cityscape\Resources\CityscapeRoadOverlay.shader =====
+
+// Unlit, vertex-coloured shader for lane markings, medians, node markers, the grid patch and
+// the road preview (built-in render pipeline). "Offset -2,-2" pulls it slightly towards the
+// camera in the depth buffer, so it does not flicker against the road or terrain when zoomed out.
+// Used by RoadSystem. If this file is missing, RoadSystem falls back to Sprites/Default.
+Shader "Cityscape/RoadOverlay"
+{
+    Properties { _Color ("Tint", Color) = (1,1,1,1) }
+    SubShader
+    {
+        Tags { "Queue"="Transparent" "RenderType"="Transparent" "IgnoreProjector"="True" }
+        Pass
+        {
+            Cull Off
+            ZWrite Off
+            Offset -2, -2
+            Blend SrcAlpha OneMinusSrcAlpha
+
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #include "UnityCG.cginc"
+
+            fixed4 _Color;
+
+            struct appdata { float4 vertex : POSITION; fixed4 color : COLOR; };
+            struct v2f { float4 pos : SV_POSITION; fixed4 color : COLOR; };
+
+            v2f vert (appdata v)
+            {
+                v2f o;
+                o.pos = UnityObjectToClipPos(v.vertex);
+                o.color = v.color * _Color;
+                return o;
+            }
+
+            fixed4 frag (v2f i) : SV_Target { return i.color; }
+            ENDCG
+        }
+    }
+    Fallback "Sprites/Default"
+}
+
 ===== FILE: Assets\Cityscape\Scripts\BuildingSystem.cs =====
 
 using System.Collections.Generic;
@@ -1018,6 +1062,7 @@ using UnityEngine.Rendering;
 //   B or 1-9   start placing (1-9 picks the building type)      R   rotate a quarter turn
 //   Left click place (a short click; dragging still moves the map)
 //   Right click / Esc  stop placing                             X   remove mode: click a building
+//   T          road mode (see RoadSystem). While road mode is on, this component ignores its keys and clicks.
 //
 // The grid is made of square cells (cellSize metres). A building's footprint (for example 6 x 6 cells)
 // is the building ONLY. Around it a "clearance" of free cells is kept (default 2) where you add
@@ -1026,6 +1071,8 @@ using UnityEngine.Rendering;
 //     green / red cells  = the building (green = can build, red = cannot)
 //     yellow cells       = clearance that stays free
 //     faint red cells    = space reserved around buildings that already exist
+// Roads and buildings keep apart: no road may touch a building's footprint or clearance, and a
+// building cannot be placed so that its footprint or clearance touches a road.
 //
 // CityCamera adds this component automatically. To change the parameters in the Inspector, add the
 // component to the camera yourself (Add Component > Building System) and edit it there.
@@ -1152,6 +1199,14 @@ public class BuildingSystem : MonoBehaviour
         if (cam == null || terrain == null) return;
         if (PauseMenu.IsOpen) { HideOverlay(); return; }
 
+        // While road mode is on, building keys and clicks are ignored.
+        if (RoadSystem.ModeActive)
+        {
+            if (mode != Mode.None) SetMode(Mode.None);
+            HideOverlay();
+            return;
+        }
+
         int n = GameInput.NumberKey();
         if (n >= 1 && n <= types.Count) { selected = n - 1; SetMode(Mode.Place); }
         if (GameInput.BuildPressed()) SetMode(mode == Mode.Place ? Mode.None : Mode.Place);
@@ -1164,7 +1219,7 @@ public class BuildingSystem : MonoBehaviour
         }
 
         Vector2 mp = GameInput.MousePosition;
-        bool overBar = BarRect().Contains(ToVirtual(mp));
+        bool overBar = BarRect().Contains(ToVirtual(mp)) || RoadSystem.OverUI(mp);
 
         // A short press-and-release is a click; moving the mouse in between makes it a drag (map pan / orbit).
         if (GameInput.LeftPressed()) { leftOnMap = !overBar; leftStart = mp; }
@@ -1223,6 +1278,7 @@ public class BuildingSystem : MonoBehaviour
 
     void SetMode(Mode m)
     {
+        if (m != Mode.None) RoadSystem.Close();   // building and road mode never run together
         mode = m;
         ModeActive = m != Mode.None;
         dirty = true;
@@ -1272,7 +1328,8 @@ public class BuildingSystem : MonoBehaviour
 
     // Finds where a ray meets the terrain surface, by stepping along it and then narrowing in.
     // (Done by height instead of with a collider, so it works even if the Terrain Physics module is off.)
-    bool GroundRay(Ray ray, out Vector3 point)
+    // Public so RoadSystem can reuse it.
+    public bool GroundRay(Ray ray, out Vector3 point)
     {
         point = Vector3.zero;
         float t = 0f, prevT = 0f, step = 4f;
@@ -1300,7 +1357,7 @@ public class BuildingSystem : MonoBehaviour
 
     int ClearanceOf(BuildingType t) { return t.clearance >= 0 ? t.clearance : defaultClearance; }
 
-    float Ground(float x, float z)
+    public float Ground(float x, float z)
     {
         return terrain.SampleHeight(new Vector3(x, 0f, z)) + terrain.transform.position.y;
     }
@@ -1337,6 +1394,11 @@ public class BuildingSystem : MonoBehaviour
         if (maxH - minH > Mathf.Tan(maxSlopeDegrees * Mathf.Deg2Rad) * longestSide)
             return "Ground is too steep";
 
+        // Roads: the footprint and its clearance must stay clear of every road.
+        // (To keep only the footprint clear, pass curX, curZ, curW, curD instead.)
+        if (RoadGraph.OverlapsCells(curX - curClr, curZ - curClr, curW + curClr * 2, curD + curClr * 2, c))
+            return "Too close to a road";
+
         foreach (var b in All)
         {
             int gap = Mathf.Max(curClr, b.clearance);
@@ -1347,7 +1409,8 @@ public class BuildingSystem : MonoBehaviour
         return null;
     }
 
-    bool IsWater(float x, float z, float groundHeight)
+    // Public so RoadSystem can reuse it.
+    public bool IsWater(float x, float z, float groundHeight)
     {
         var ray = new Ray(new Vector3(x, 5000f, z), Vector3.down);
         RaycastHit hit;
@@ -1589,7 +1652,8 @@ public class BuildingSystem : MonoBehaviour
 
     // ---------- Bar and text (OnGUI) ----------
 
-    Rect BarRect()
+    // Public so RoadSystem can put its toolbar right above this one.
+    public Rect BarRect()
     {
         float w = (types.Count + 1) * (BtnW + BtnGap) - BtnGap + BarPad * 2f;
         float h = BtnH + BarPad * 2f;
@@ -1644,9 +1708,9 @@ public class BuildingSystem : MonoBehaviour
             MenuUI.Hint(new Rect(cx - 700, 20, 1400, 40), "Remove mode: click a building to remove it", Color.white);
             MenuUI.Hint(new Rect(cx - 700, bar.y - 50, 1400, 40), "X / Esc / Right-click to stop", new Color(1f, 1f, 1f, 0.85f));
         }
-        else
+        else if (!RoadSystem.ModeActive)
         {
-            MenuUI.Hint(new Rect(cx - 700, bar.y - 50, 1400, 40), "B or 1-" + types.Count + " build    X remove", new Color(1f, 1f, 1f, 0.7f));
+            MenuUI.Hint(new Rect(cx - 700, bar.y - 50, 1400, 40), "B or 1-" + types.Count + " build    X remove    T roads", new Color(1f, 1f, 1f, 0.7f));
         }
         MenuUI.End();
     }
@@ -1745,6 +1809,9 @@ public class CityCamera : MonoBehaviour
             building = gameObject.AddComponent<BuildingSystem>(); // B / 1-3 to place buildings
         building.terrain = terrain;
         building.cam = cam;
+
+        if (GetComponent<RoadSystem>() == null)
+            gameObject.AddComponent<RoadSystem>(); // T = road mode
 
         if (GetComponent<PauseMenu>() == null)
             gameObject.AddComponent<PauseMenu>(); // Esc opens the in-game menu
@@ -1846,8 +1913,8 @@ public class CityCamera : MonoBehaviour
     {
         shownFor += Time.unscaledDeltaTime;
         if (shownFor < 15f && !PauseMenu.IsOpen)
-            GUI.Label(new Rect(12, 10, 700, 50),
-                "WASD move   Q/E rotate   Mouse wheel zoom   Left mouse drag move map   Right mouse drag orbit   Shift fast   B build   Esc menu");
+            GUI.Label(new Rect(12, 10, 900, 50),
+                "WASD move   Q/E rotate   Mouse wheel zoom   Left mouse drag move map   Right mouse drag orbit   Shift fast   B build   T roads   Esc menu");
     }
 
 #if ENABLE_INPUT_SYSTEM && !ENABLE_LEGACY_INPUT_MANAGER
@@ -2001,7 +2068,7 @@ using UnityEngine;
 using UnityEngine.InputSystem;
 #endif
 
-// One place that reads the keys and mouse buttons the building system needs,
+// One place that reads the keys and mouse buttons the building and road systems need,
 // so it works with both the old and the new Input System.
 public static class GameInput
 {
@@ -2026,6 +2093,16 @@ public static class GameInput
     public static bool RemovePressed() { return Keyboard.current != null && Keyboard.current.xKey.wasPressedThisFrame; }
     public static bool RotatePressed() { return Keyboard.current != null && Keyboard.current.rKey.wasPressedThisFrame; }
     public static bool EscapePressed() { return Keyboard.current != null && Keyboard.current.escapeKey.wasPressedThisFrame; }
+
+    // Road system keys
+    public static bool RoadPressed() { return Keyboard.current != null && Keyboard.current.tKey.wasPressedThisFrame; }
+    public static bool TabPressed() { return Keyboard.current != null && Keyboard.current.tabKey.wasPressedThisFrame; }
+    public static bool GridPressed() { return Keyboard.current != null && Keyboard.current.gKey.wasPressedThisFrame; }
+
+    static bool Ctrl() { var k = Keyboard.current; return k != null && (k.leftCtrlKey.isPressed || k.rightCtrlKey.isPressed); }
+    static bool Shift() { var k = Keyboard.current; return k != null && (k.leftShiftKey.isPressed || k.rightShiftKey.isPressed); }
+    public static bool UndoPressed() { return Ctrl() && !Shift() && Keyboard.current.zKey.wasPressedThisFrame; }
+    public static bool RedoPressed() { return Ctrl() && (Keyboard.current.yKey.wasPressedThisFrame || (Shift() && Keyboard.current.zKey.wasPressedThisFrame)); }
 #else
     public static Vector2 MousePosition { get { return Input.mousePosition; } }
     public static bool LeftPressed() { return Input.GetMouseButtonDown(0); }
@@ -2045,6 +2122,16 @@ public static class GameInput
     public static bool RemovePressed() { return Input.GetKeyDown(KeyCode.X); }
     public static bool RotatePressed() { return Input.GetKeyDown(KeyCode.R); }
     public static bool EscapePressed() { return Input.GetKeyDown(KeyCode.Escape); }
+
+    // Road system keys
+    public static bool RoadPressed() { return Input.GetKeyDown(KeyCode.T); }
+    public static bool TabPressed() { return Input.GetKeyDown(KeyCode.Tab); }
+    public static bool GridPressed() { return Input.GetKeyDown(KeyCode.G); }
+
+    static bool Ctrl() { return Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl); }
+    static bool Shift() { return Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift); }
+    public static bool UndoPressed() { return Ctrl() && !Shift() && Input.GetKeyDown(KeyCode.Z); }
+    public static bool RedoPressed() { return Ctrl() && (Input.GetKeyDown(KeyCode.Y) || (Shift() && Input.GetKeyDown(KeyCode.Z))); }
 #endif
 }
 
@@ -2286,8 +2373,8 @@ public class PauseMenu : MonoBehaviour
     {
         if (EscapePressed())
         {
-            // While placing a building, Esc stops placing instead of opening the menu.
-            if (!IsOpen && (BuildingSystem.ModeActive || BuildingSystem.EscapeHandledFrame == Time.frameCount))
+            // While placing a building or drawing a road, Esc stops that instead of opening the menu.
+            if (!IsOpen && (BuildingSystem.ModeActive || RoadSystem.ModeActive || BuildingSystem.EscapeHandledFrame == Time.frameCount))
                 return;
             if (IsOpen && options) options = false;
             else Toggle(!IsOpen);
@@ -2379,5 +2466,2454 @@ public class PlacedBuilding : MonoBehaviour
         Vector3 size = new Vector3(width * cellSize, 1f, depth * cellSize);
         Vector3 center = new Vector3((cellX + width * 0.5f) * cellSize, transform.position.y, (cellZ + depth * 0.5f) * cellSize);
         return new Bounds(center, size);
+    }
+}
+
+===== FILE: Assets\Cityscape\Scripts\RoadGraph.cs =====
+
+using System.Collections.Generic;
+using UnityEngine;
+
+// The road network as a graph. No rendering and no input in here.
+//
+//   RoadNode     a point where roads start, end or meet
+//   RoadSegment  one piece of road between two nodes: straight, or a quadratic Bezier curve
+//                with one control point. Holds its sampled points (ground followed every ~2.5 m).
+//   RoadCommand  a list of "add / remove node / segment" steps, so everything can be undone and redone
+//   RoadGraph    the nodes and segments, plus connectivity (which roads are reachable from the first road)
+//
+// Made to grow: a roundabout later is a set of Curved segments around a node with a different
+// RoadNodeKind, and RoadSegment.Rebuild is the only place that turns a segment into points.
+//
+// RoadGraph.OverlapsCells(...) is used by BuildingSystem to refuse buildings on top of roads.
+
+public class RoadNode
+{
+    public int id;
+    public Vector3 position;               // x, z = place on the map, y = ground height
+    public RoadNodeKind kind = RoadNodeKind.Plain;
+    public readonly List<int> segmentIds = new List<int>();
+
+    [System.NonSerialized] public int network = -1;     // set by RoadGraph.Recompute
+    [System.NonSerialized] public bool reachable = true;
+
+    public Vector2 Plan { get { return new Vector2(position.x, position.z); } }
+}
+
+public class RoadSegment
+{
+    public int id;
+    public RoadType type;
+    public RoadShape shape;
+    public int nodeA, nodeB;
+    public Vector2 posA, posB;             // end points (x, z)
+    public Vector2 control;                // Bezier control point (x, z), only used when shape is Curved
+
+    public float length;                   // cached length of the sampled points, metres
+    public Vector3[] points = new Vector3[0];   // sampled centre line, y = ground height
+    public float[] ts = new float[0];           // Bezier parameter 0..1 at each sample
+    public float[] along = new float[0];        // distance along the road at each sample
+    public Vector2 boundsMin, boundsMax;        // box around the sampled points (x, z)
+
+    public Vector2 PlanPoint(float t)
+    {
+        if (shape == RoadShape.Straight)
+            return Vector2.Lerp(posA, posB, t);
+        float u = 1f - t;
+        return u * u * posA + 2f * u * t * control + t * t * posB;
+    }
+
+    public Vector2 PlanTangent(float t)
+    {
+        Vector2 d = shape == RoadShape.Straight
+            ? posB - posA
+            : 2f * (1f - t) * (control - posA) + 2f * t * (posB - control);
+        if (d.sqrMagnitude < 1e-8f) d = posB - posA;
+        return d.sqrMagnitude > 1e-8f ? d.normalized : Vector2.right;
+    }
+
+    // Direction the road leaves the given node in.
+    public Vector2 TangentAwayFrom(int nodeId)
+    {
+        int n = points.Length;
+        if (n < 2) return Vector2.right;
+        Vector2 d = nodeId == nodeA
+            ? RoadMath.P2(points[1] - points[0])
+            : RoadMath.P2(points[n - 2] - points[n - 1]);
+        return d.sqrMagnitude > 1e-8f ? d.normalized : Vector2.right;
+    }
+
+    // Samples the road every `spacing` metres, following the ground.
+    public void Rebuild(System.Func<float, float, float> ground, float spacing)
+    {
+        const int fine = 48;
+        int steps = shape == RoadShape.Straight ? 1 : fine;
+        var cum = new float[steps + 1];
+        Vector2 prev = posA;
+        for (int i = 1; i <= steps; i++)
+        {
+            Vector2 p = PlanPoint(i / (float)steps);
+            cum[i] = cum[i - 1] + Vector2.Distance(prev, p);
+            prev = p;
+        }
+        float planLength = cum[steps];
+        int n = Mathf.Max(2, Mathf.CeilToInt(planLength / Mathf.Max(spacing, 0.5f)) + 1);
+
+        points = new Vector3[n];
+        ts = new float[n];
+        along = new float[n];
+
+        int k = 0;
+        for (int i = 0; i < n; i++)
+        {
+            // evenly spaced along the road (not evenly spaced in the Bezier parameter)
+            float target = planLength * i / (n - 1);
+            while (k < steps - 1 && cum[k + 1] < target) k++;
+            float span = cum[k + 1] - cum[k];
+            float f = span > 1e-5f ? Mathf.Clamp01((target - cum[k]) / span) : 0f;
+            float t = (k + f) / steps;
+            ts[i] = t;
+            Vector2 p = PlanPoint(t);
+            points[i] = new Vector3(p.x, ground(p.x, p.y), p.y);
+        }
+
+        length = 0f;
+        along[0] = 0f;
+        boundsMin = new Vector2(points[0].x, points[0].z);
+        boundsMax = boundsMin;
+        for (int i = 1; i < n; i++)
+        {
+            length += Vector3.Distance(points[i - 1], points[i]);
+            along[i] = length;
+            boundsMin = Vector2.Min(boundsMin, new Vector2(points[i].x, points[i].z));
+            boundsMax = Vector2.Max(boundsMax, new Vector2(points[i].x, points[i].z));
+        }
+    }
+
+    // Distance from a point to the centre line, with the Bezier parameter and the closest point.
+    public float DistanceTo(Vector2 p, out float t, out Vector2 closest)
+    {
+        float best = float.MaxValue;
+        t = 0f;
+        closest = posA;
+        for (int i = 0; i < points.Length - 1; i++)
+        {
+            Vector2 a = new Vector2(points[i].x, points[i].z);
+            Vector2 b = new Vector2(points[i + 1].x, points[i + 1].z);
+            Vector2 ab = b - a;
+            float l2 = ab.sqrMagnitude;
+            float f = l2 > 1e-8f ? Mathf.Clamp01(Vector2.Dot(p - a, ab) / l2) : 0f;
+            Vector2 q = a + ab * f;
+            float d = (p - q).sqrMagnitude;
+            if (d < best)
+            {
+                best = d;
+                closest = q;
+                t = Mathf.Lerp(ts[i], ts[i + 1], f);
+            }
+        }
+        return Mathf.Sqrt(best);
+    }
+}
+
+// One undoable change to the network: an ordered list of "add / remove" steps.
+public class RoadCommand
+{
+    struct Op
+    {
+        public bool add;
+        public RoadNode node;
+        public RoadSegment seg;
+    }
+
+    readonly List<Op> ops = new List<Op>();
+
+    public void AddNode(RoadNode n) { ops.Add(new Op { add = true, node = n }); }
+    public void RemoveNode(RoadNode n) { ops.Add(new Op { add = false, node = n }); }
+    public void AddSegment(RoadSegment s) { ops.Add(new Op { add = true, seg = s }); }
+    public void RemoveSegment(RoadSegment s) { ops.Add(new Op { add = false, seg = s }); }
+
+    public void Do(RoadGraph g)
+    {
+        for (int i = 0; i < ops.Count; i++)
+            Apply(g, ops[i], false);
+        g.Recompute();
+    }
+
+    public void Undo(RoadGraph g)
+    {
+        for (int i = ops.Count - 1; i >= 0; i--)
+            Apply(g, ops[i], true);
+        g.Recompute();
+    }
+
+    static void Apply(RoadGraph g, Op op, bool invert)
+    {
+        bool add = op.add != invert;
+        if (op.node != null)
+        {
+            if (add) g.AddNode(op.node); else g.RemoveNode(op.node);
+        }
+        else
+        {
+            if (add) g.AddSegment(op.seg); else g.RemoveSegment(op.seg);
+        }
+    }
+}
+
+public class RoadGraph
+{
+    // The graph of the running game. BuildingSystem asks it about roads through OverlapsCells.
+    public static RoadGraph Current;
+
+    public readonly Dictionary<int, RoadNode> nodes = new Dictionary<int, RoadNode>();
+    public readonly Dictionary<int, RoadSegment> segments = new Dictionary<int, RoadSegment>();
+
+    public int version;           // goes up on every change
+    public int sourceId;          // the "source" node: roads are connected if they can be reached from it
+    public int networks;          // groups of roads that touch each other
+    public int disconnected;      // groups that cannot be reached from the source
+
+    int nextNodeId = 1, nextSegmentId = 1;
+
+    // ---------- creating (not added to the graph until a RoadCommand does it) ----------
+
+    public RoadNode NewNode(Vector3 position)
+    {
+        return new RoadNode { id = nextNodeId++, position = position };
+    }
+
+    public RoadSegment NewSegment(RoadType type, RoadNode a, RoadNode b, RoadShape shape, Vector2 control,
+                                  System.Func<float, float, float> ground, float spacing)
+    {
+        var s = new RoadSegment
+        {
+            id = nextSegmentId++,
+            type = type,
+            shape = shape,
+            nodeA = a.id,
+            nodeB = b.id,
+            posA = a.Plan,
+            posB = b.Plan,
+            control = control
+        };
+        s.Rebuild(ground, spacing);
+        return s;
+    }
+
+    // ---------- changing (used by RoadCommand) ----------
+
+    public void AddNode(RoadNode n) { nodes[n.id] = n; }
+    public void RemoveNode(RoadNode n) { nodes.Remove(n.id); }
+
+    public void AddSegment(RoadSegment s)
+    {
+        segments[s.id] = s;
+        nodes[s.nodeA].segmentIds.Add(s.id);
+        nodes[s.nodeB].segmentIds.Add(s.id);
+    }
+
+    public void RemoveSegment(RoadSegment s)
+    {
+        segments.Remove(s.id);
+        nodes[s.nodeA].segmentIds.Remove(s.id);
+        nodes[s.nodeB].segmentIds.Remove(s.id);
+    }
+
+    // ---------- queries ----------
+
+    public RoadNode FindNode(Vector2 p, float radius)
+    {
+        RoadNode best = null;
+        float bestSqr = radius * radius;
+        foreach (var n in nodes.Values)
+        {
+            float d = (n.Plan - p).sqrMagnitude;
+            if (d <= bestSqr) { bestSqr = d; best = n; }
+        }
+        return best;
+    }
+
+    // The segment whose road surface is under (or within `padding` metres of) the point.
+    public RoadSegment FindSegment(Vector2 p, float padding, out float t, out float dist)
+    {
+        RoadSegment best = null;
+        float bestDist = float.MaxValue;
+        t = 0f;
+        dist = 0f;
+        foreach (var s in segments.Values)
+        {
+            float reach = s.type.FullWidth * 0.5f + padding;
+            if (p.x < s.boundsMin.x - reach || p.x > s.boundsMax.x + reach ||
+                p.y < s.boundsMin.y - reach || p.y > s.boundsMax.y + reach)
+                continue;
+            float st;
+            Vector2 q;
+            float d = s.DistanceTo(p, out st, out q);
+            if (d > reach || d >= bestDist) continue;
+            bestDist = d;
+            best = s;
+            t = st;
+            dist = d;
+        }
+        return best;
+    }
+
+    // ---------- connectivity ----------
+
+    // Flood fill from the source node. Network 0 is the one the source is in.
+    public void Recompute()
+    {
+        version++;
+        if (!nodes.ContainsKey(sourceId))
+        {
+            sourceId = 0;
+            foreach (var n in nodes.Values)
+                if (sourceId == 0 || n.id < sourceId) sourceId = n.id;
+        }
+
+        foreach (var n in nodes.Values) n.network = -1;
+        networks = 0;
+        if (sourceId != 0)
+        {
+            Flood(nodes[sourceId], 0);
+            networks = 1;
+        }
+        foreach (var n in nodes.Values)
+        {
+            if (n.network < 0)
+            {
+                Flood(n, networks);
+                networks++;
+            }
+        }
+        disconnected = Mathf.Max(0, networks - 1);
+        foreach (var n in nodes.Values) n.reachable = n.network == 0;
+    }
+
+    void Flood(RoadNode start, int network)
+    {
+        var stack = new Stack<RoadNode>();
+        start.network = network;
+        stack.Push(start);
+        while (stack.Count > 0)
+        {
+            RoadNode n = stack.Pop();
+            for (int i = 0; i < n.segmentIds.Count; i++)
+            {
+                RoadSegment s = segments[n.segmentIds[i]];
+                RoadNode o = nodes[s.nodeA == n.id ? s.nodeB : s.nodeA];
+                if (o.network < 0)
+                {
+                    o.network = network;
+                    stack.Push(o);
+                }
+            }
+        }
+    }
+
+    // ---------- hook for BuildingSystem ----------
+
+    // True if any road touches the rectangle of cells (cellX, cellZ) to (cellX + w, cellZ + d).
+    public static bool OverlapsCells(int cellX, int cellZ, int w, int d, float cellSize)
+    {
+        RoadGraph g = Current;
+        if (g == null) return false;
+        Vector2 min = new Vector2(cellX * cellSize, cellZ * cellSize);
+        Vector2 max = new Vector2((cellX + w) * cellSize, (cellZ + d) * cellSize);
+        foreach (var s in g.segments.Values)
+        {
+            float hw = s.type.FullWidth * 0.5f;
+            if (s.boundsMax.x + hw < min.x || s.boundsMin.x - hw > max.x ||
+                s.boundsMax.y + hw < min.y || s.boundsMin.y - hw > max.y)
+                continue;
+            if (RoadMath.PolylineHitsRect(s.points, hw, min, max))
+                return true;
+        }
+        return false;
+    }
+}
+
+// Small geometry helpers (all in the x, z plane).
+public static class RoadMath
+{
+    public static Vector2 P2(Vector3 v) { return new Vector2(v.x, v.z); }
+
+    public static float PointSegmentDistanceSqr(Vector2 p, Vector2 a, Vector2 b)
+    {
+        Vector2 ab = b - a;
+        float l2 = ab.sqrMagnitude;
+        float f = l2 > 1e-8f ? Mathf.Clamp01(Vector2.Dot(p - a, ab) / l2) : 0f;
+        return (p - (a + ab * f)).sqrMagnitude;
+    }
+
+    public static float PointRectDistance(Vector2 p, Vector2 min, Vector2 max)
+    {
+        float dx = Mathf.Max(Mathf.Max(min.x - p.x, 0f), p.x - max.x);
+        float dz = Mathf.Max(Mathf.Max(min.y - p.y, 0f), p.y - max.y);
+        return Mathf.Sqrt(dx * dx + dz * dz);
+    }
+
+    static bool Clip(float p, float q, ref float t0, ref float t1)
+    {
+        if (Mathf.Abs(p) < 1e-9f) return q >= 0f;
+        float r = q / p;
+        if (p < 0f)
+        {
+            if (r > t1) return false;
+            if (r > t0) t0 = r;
+        }
+        else
+        {
+            if (r < t0) return false;
+            if (r < t1) t1 = r;
+        }
+        return true;
+    }
+
+    public static bool SegmentIntersectsRect(Vector2 a, Vector2 b, Vector2 min, Vector2 max)
+    {
+        float t0 = 0f, t1 = 1f;
+        Vector2 d = b - a;
+        return Clip(-d.x, a.x - min.x, ref t0, ref t1) && Clip(d.x, max.x - a.x, ref t0, ref t1) &&
+               Clip(-d.y, a.y - min.y, ref t0, ref t1) && Clip(d.y, max.y - a.y, ref t0, ref t1);
+    }
+
+    public static float SegmentRectDistance(Vector2 a, Vector2 b, Vector2 min, Vector2 max)
+    {
+        if (SegmentIntersectsRect(a, b, min, max)) return 0f;
+        float d = Mathf.Min(PointRectDistance(a, min, max), PointRectDistance(b, min, max));
+        Vector2 c1 = new Vector2(max.x, min.y), c3 = new Vector2(min.x, max.y);
+        d = Mathf.Min(d, Mathf.Sqrt(PointSegmentDistanceSqr(min, a, b)));
+        d = Mathf.Min(d, Mathf.Sqrt(PointSegmentDistanceSqr(c1, a, b)));
+        d = Mathf.Min(d, Mathf.Sqrt(PointSegmentDistanceSqr(max, a, b)));
+        d = Mathf.Min(d, Mathf.Sqrt(PointSegmentDistanceSqr(c3, a, b)));
+        return d;
+    }
+
+    // Does a road of half-width `radius` along these points touch the rectangle?
+    public static bool PolylineHitsRect(Vector3[] pts, float radius, Vector2 min, Vector2 max)
+    {
+        for (int i = 0; i < pts.Length - 1; i++)
+            if (SegmentRectDistance(P2(pts[i]), P2(pts[i + 1]), min, max) < radius)
+                return true;
+        return false;
+    }
+
+    static float PointToPolylineSqr(Vector2 p, Vector3[] b)
+    {
+        float best = float.MaxValue;
+        for (int j = 0; j < b.Length - 1; j++)
+        {
+            float d = PointSegmentDistanceSqr(p, P2(b[j]), P2(b[j + 1]));
+            if (d < best) best = d;
+        }
+        return best;
+    }
+
+    // Smallest distance from (every `stride`-th point of) polyline a to polyline b.
+    // Stops early once it is below stopBelow.
+    public static float PolylineDistance(Vector3[] a, int stride, Vector3[] b, float stopBelow)
+    {
+        float best = float.MaxValue;
+        float stopSqr = stopBelow * stopBelow;
+        if (stride < 1) stride = 1;
+        for (int i = 0; i < a.Length; i += stride)
+        {
+            best = Mathf.Min(best, PointToPolylineSqr(P2(a[i]), b));
+            if (best < stopSqr) return Mathf.Sqrt(best);
+        }
+        best = Mathf.Min(best, PointToPolylineSqr(P2(a[a.Length - 1]), b));
+        return Mathf.Sqrt(best);
+    }
+
+    // Tightest radius of a quadratic Bezier (metres). float.MaxValue for a straight one.
+    public static float MinRadius(Vector2 a, Vector2 c, Vector2 b)
+    {
+        Vector2 acc = 2f * (a - 2f * c + b);
+        float maxCurvature = 0f;
+        for (int i = 0; i <= 32; i++)
+        {
+            float t = i / 32f;
+            Vector2 d = 2f * (1f - t) * (c - a) + 2f * t * (b - c);
+            float speed = d.magnitude;
+            if (speed < 1e-4f) return 0f;
+            float k = Mathf.Abs(d.x * acc.y - d.y * acc.x) / (speed * speed * speed);
+            if (k > maxCurvature) maxCurvature = k;
+        }
+        return maxCurvature < 1e-6f ? float.MaxValue : 1f / maxCurvature;
+    }
+}
+
+===== FILE: Assets\Cityscape\Scripts\RoadJunctions.cs =====
+
+using System.Collections.Generic;
+using UnityEngine;
+
+// Junction rules, road paint and 3D signs.
+//
+// Wherever 3 or more roads meet at a node the junction is analysed:
+//   - the two arms that point most nearly in opposite directions are the THROUGH road: they have the right of way
+//   - every other arm is a side road and must STOP (stop sign + white stop line on its incoming lane)
+//   - if all arms are big roads (4+ lanes), or it is a 4+ way junction with a big road, it gets TRAFFIC LIGHTS
+//     instead (through arms show green, the others red) and big approaches get a painted left-turn arrow
+//   - cars drive on the RIGHT, so the incoming lane of an arm is on its right-hand side as the car arrives
+// The result (Junction / JunctionArm) is plain data, so the traffic code can read it later.
+public enum JunctionControl { StopSigns, TrafficLights }
+
+public class JunctionArm
+{
+    public int segmentId;
+    public RoadType type;
+    public float length;       // length of the road piece
+    public Vector2 dir;        // unit direction leaving the node along this arm
+    public bool priority;      // part of the through road
+    public bool stop;          // must stop and give way
+    public bool light;         // has a traffic light
+    public bool leftTurn;      // paint a left-turn arrow in the left lane
+}
+
+public class Junction
+{
+    public RoadNode node;
+    public Vector2 pos;
+    public float radius;       // radius of the asphalt pad in the middle
+    public JunctionControl control;
+    public readonly List<JunctionArm> arms = new List<JunctionArm>();
+}
+
+public static class RoadJunctions
+{
+    // The tightest asphalt half-width among the roads at a node = radius of the round pad that fills the corner.
+    public static float PadRadius(RoadGraph g, RoadNode n)
+    {
+        float r = 0f;
+        for (int i = 0; i < n.segmentIds.Count; i++)
+            r = Mathf.Max(r, g.segments[n.segmentIds[i]].type.width * 0.5f);
+        return r;
+    }
+
+    public static Junction Analyse(RoadGraph g, RoadNode n)
+    {
+        int count = n.segmentIds.Count;
+        if (count < 3) return null;
+        var j = new Junction { node = n, pos = n.Plan, radius = PadRadius(g, n) };
+        bool allBig = true;
+        int maxLanes = 0;
+        for (int i = 0; i < count; i++)
+        {
+            RoadSegment s = g.segments[n.segmentIds[i]];
+            j.arms.Add(new JunctionArm { segmentId = s.id, type = s.type, length = s.length, dir = s.TangentAwayFrom(n.id) });
+            if (s.type.lanes < 4) allBig = false;
+            maxLanes = Mathf.Max(maxLanes, s.type.lanes);
+        }
+
+        // through road = the most "opposite" pair of arms (wider roads win ties)
+        int bi = 0, bj = 1;
+        float best = -1f;
+        for (int a = 0; a < count; a++)
+            for (int b = a + 1; b < count; b++)
+            {
+                float score = Vector2.Angle(j.arms[a].dir, j.arms[b].dir) + 0.05f * (j.arms[a].type.width + j.arms[b].type.width);
+                if (score > best) { best = score; bi = a; bj = b; }
+            }
+
+        bool lights = allBig || (count >= 4 && maxLanes >= 4);
+        j.control = lights ? JunctionControl.TrafficLights : JunctionControl.StopSigns;
+        for (int k = 0; k < count; k++)
+        {
+            JunctionArm arm = j.arms[k];
+            arm.priority = k == bi || k == bj;
+            arm.light = lights;
+            arm.stop = !lights && !arm.priority;
+
+            // left-turn arrow: big approaches with another road leaving on the left
+            if (arm.type.lanes >= 4)
+            {
+                Vector2 heading = -arm.dir;
+                Vector2 left = new Vector2(-heading.y, heading.x);
+                for (int o = 0; o < count; o++)
+                    if (o != k && Vector2.Dot(j.arms[o].dir, left) > 0.35f) { arm.leftTurn = true; break; }
+            }
+        }
+        return j;
+    }
+
+    // ---------- road paint (stop lines, left-turn arrows) ----------
+
+    static void Tri(List<Vector3> v, List<Color> c, List<int> idx, Vector2 a, Vector2 b, Vector2 d, Color col,
+                    System.Func<float, float, float> ground)
+    {
+        float cross = (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x);
+        if (cross > 0f) { Vector2 t = b; b = d; d = t; }   // keep the triangle facing up
+        int s = v.Count;
+        v.Add(new Vector3(a.x, ground(a.x, a.y), a.y));
+        v.Add(new Vector3(b.x, ground(b.x, b.y), b.y));
+        v.Add(new Vector3(d.x, ground(d.x, d.y), d.y));
+        c.Add(col); c.Add(col); c.Add(col);
+        idx.Add(s); idx.Add(s + 1); idx.Add(s + 2);
+    }
+
+    static void Quad(List<Vector3> v, List<Color> c, List<int> idx, Vector2 a, Vector2 b, Vector2 d, Vector2 e, Color col,
+                     System.Func<float, float, float> ground)
+    {
+        Tri(v, c, idx, a, b, d, col, ground);
+        Tri(v, c, idx, a, d, e, col, ground);
+    }
+
+    public static void BuildPaint(Junction j, System.Func<float, float, float> ground,
+                                  List<Vector3> v, List<Color> c, List<int> idx)
+    {
+        Color white = RoadMeshBuilder.MarkWhite;
+        foreach (var arm in j.arms)
+        {
+            Vector2 dir = arm.dir;
+            Vector2 inSide = new Vector2(-dir.y, dir.x);      // right-hand side of a car arriving at the node
+            float hw = arm.type.width * 0.5f;
+            float med = Mathf.Max(0f, arm.type.median);
+            float d0 = j.radius + 1.0f;                       // stop line distance from the middle of the junction
+            if (arm.length < d0 + 8f) continue;
+
+            if (arm.stop || arm.light)
+            {
+                float lat0 = Mathf.Max(med * 0.5f, 0.15f) + 0.1f, lat1 = hw - 0.25f;
+                Vector2 b0 = j.pos + dir * d0;
+                Quad(v, c, idx, b0 + inSide * lat0, b0 + inSide * lat1, b0 + inSide * lat1 + dir * 0.5f, b0 + inSide * lat0 + dir * 0.5f, white, ground);
+            }
+
+            if (arm.leftTurn)
+            {
+                int perSide = Mathf.Max(1, arm.type.lanes / 2);
+                float laneW = (arm.type.width - med) / (perSide * 2f);
+                float lat = med * 0.5f + laneW * 0.5f;        // the lane next to the median = the left lane
+                Vector2 f = -dir;                             // the way the car is heading
+                Vector2 l = new Vector2(-f.y, f.x);           // its left
+                Vector2 P = j.pos + dir * (j.radius + 6.5f) + inSide * lat;
+                Vector2 tail = P + dir * 1.8f, top = P - dir * 0.1f;
+                const float t = 0.13f;
+                Quad(v, c, idx, tail + l * t, tail - l * t, top - l * t, top + l * t, white, ground);                       // shaft
+                Quad(v, c, idx, top - f * t - l * t, top - f * t + l * 1.0f, top + f * t + l * 1.0f, top + f * t - l * t, white, ground); // bend to the left
+                Tri(v, c, idx, top + l * 1.0f + f * 0.45f, top + l * 1.0f - f * 0.45f, top + l * 1.6f, white, ground);     // arrow head
+            }
+        }
+    }
+
+    // ---------- 3D signs and traffic lights ----------
+
+    static GameObject Prim(PrimitiveType type, Transform parent, Vector3 pos, Vector3 scale, Quaternion rot, Material m)
+    {
+        var go = GameObject.CreatePrimitive(type);
+        Object.Destroy(go.GetComponent<Collider>());
+        go.transform.SetParent(parent, false);
+        go.transform.SetPositionAndRotation(pos, rot);
+        go.transform.localScale = scale;
+        var r = go.GetComponent<Renderer>();
+        r.sharedMaterial = m;
+        r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+        return go;
+    }
+
+    public static void BuildSigns(Junction j, System.Func<float, float, float> ground, Transform parent,
+                                  System.Func<Color, Material> mat)
+    {
+        Material pole = mat(new Color(0.35f, 0.36f, 0.38f));
+        foreach (var arm in j.arms)
+        {
+            if (!arm.stop && !arm.light) continue;
+            Vector2 dir = arm.dir;
+            Vector2 inSide = new Vector2(-dir.y, dir.x);
+            float lateral = arm.type.width * 0.5f + Mathf.Max(arm.type.sidewalk * 0.5f, 0.8f);
+            Vector2 p = j.pos + dir * (j.radius + 1.5f) + inSide * lateral;
+            if (arm.length < j.radius + 6f) continue;
+            float gy = ground(p.x, p.y) + (arm.type.sidewalk > 0.05f ? RoadMeshBuilder.SidewalkHeight : 0f);
+            Vector3 face = new Vector3(dir.x, 0f, dir.y);      // the sign faces the cars that arrive
+            Quaternion look = Quaternion.LookRotation(face);
+            Vector3 b = new Vector3(p.x, gy, p.y);
+
+            if (arm.stop)
+            {
+                Prim(PrimitiveType.Cylinder, parent, b + Vector3.up * 1.4f, new Vector3(0.12f, 1.4f, 0.12f), Quaternion.identity, pole);
+                Vector3 c = b + Vector3.up * 2.7f + face * 0.1f;
+                Quaternion disc = Quaternion.FromToRotation(Vector3.up, face);
+                Prim(PrimitiveType.Cylinder, parent, c, new Vector3(0.95f, 0.03f, 0.95f), disc, mat(new Color(0.78f, 0.08f, 0.08f)));
+                Prim(PrimitiveType.Cylinder, parent, c + face * 0.025f, new Vector3(0.8f, 0.03f, 0.8f), disc, mat(Color.white));
+                Prim(PrimitiveType.Cylinder, parent, c + face * 0.05f, new Vector3(0.68f, 0.03f, 0.68f), disc, mat(new Color(0.78f, 0.08f, 0.08f)));
+            }
+            else
+            {
+                Prim(PrimitiveType.Cylinder, parent, b + Vector3.up * 1.7f, new Vector3(0.13f, 1.7f, 0.13f), Quaternion.identity, pole);
+                Vector3 head = b + Vector3.up * 3.1f + face * 0.05f;
+                Prim(PrimitiveType.Cube, parent, head, new Vector3(0.42f, 1.15f, 0.36f), look, mat(new Color(0.08f, 0.08f, 0.09f)));
+                Color red = arm.priority ? new Color(0.25f, 0.05f, 0.05f) : new Color(1f, 0.12f, 0.1f);
+                Color amber = new Color(0.3f, 0.22f, 0.04f);
+                Color green = arm.priority ? new Color(0.15f, 1f, 0.3f) : new Color(0.04f, 0.2f, 0.07f);
+                Vector3 front = head + face * 0.2f;
+                Prim(PrimitiveType.Sphere, parent, front + Vector3.up * 0.38f, Vector3.one * 0.28f, look, mat(red));
+                Prim(PrimitiveType.Sphere, parent, front, Vector3.one * 0.28f, look, mat(amber));
+                Prim(PrimitiveType.Sphere, parent, front - Vector3.up * 0.38f, Vector3.one * 0.28f, look, mat(green));
+            }
+        }
+    }
+}
+
+===== FILE: Assets\Cityscape\Scripts\RoadMeshBuilder.cs =====
+
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+// Turns road segments into meshes. Nothing here knows about input or the graph.
+//
+//   Surface   the asphalt ribbon, a few vertices across so it follows the ground sideways too
+//   Marks     dashed centre / double centre / lane lines / median, as flat vertex-coloured strips
+//   Discs, lines  helpers for node markers, the grid patch and the preview
+//
+// Everything is built at ground height. RoadSystem lifts whole groups a little above the ground
+// (more when zoomed out) so nothing flickers against the terrain.
+public static class RoadMeshBuilder
+{
+    public static readonly Color MarkWhite = new Color(0.92f, 0.92f, 0.88f, 1f);
+    public static readonly Color MarkYellow = new Color(0.95f, 0.78f, 0.15f, 1f);
+    public static readonly Color MedianColor = new Color(0.45f, 0.50f, 0.40f, 1f);
+    public static readonly Color SidewalkColor = new Color(0.64f, 0.64f, 0.61f, 1f);
+    public static readonly Color CurbColor = new Color(0.80f, 0.80f, 0.77f, 1f);
+
+    // Sideways direction at sample i (x, z).
+    public static Vector2 Right(RoadSegment s, int i)
+    {
+        int n = s.points.Length;
+        Vector3 a = s.points[Mathf.Max(i - 1, 0)];
+        Vector3 b = s.points[Mathf.Min(i + 1, n - 1)];
+        Vector2 f = new Vector2(b.x - a.x, b.z - a.z);
+        if (f.sqrMagnitude < 1e-8f) return new Vector2(1f, 0f);
+        f.Normalize();
+        return new Vector2(f.y, -f.x);
+    }
+
+    // Position and sideways direction at a distance along the road.
+    static void Frame(RoadSegment s, float d, out Vector2 pos, out Vector2 right)
+    {
+        int n = s.points.Length;
+        int lo = 0, hi = n - 2;
+        while (lo < hi)
+        {
+            int mid = (lo + hi + 1) >> 1;
+            if (s.along[mid] <= d) lo = mid; else hi = mid - 1;
+        }
+        int i = lo;
+        float span = s.along[i + 1] - s.along[i];
+        float f = span > 1e-5f ? Mathf.Clamp01((d - s.along[i]) / span) : 0f;
+        Vector3 p = Vector3.Lerp(s.points[i], s.points[i + 1], f);
+        pos = new Vector2(p.x, p.z);
+        right = Vector2.Lerp(Right(s, i), Right(s, i + 1), f);
+        right = right.sqrMagnitude > 1e-6f ? right.normalized : Right(s, i);
+    }
+
+    public static void Apply(Mesh m, List<Vector3> v, List<Color> c, List<int> idx, MeshTopology topology)
+    {
+        m.Clear();
+        m.indexFormat = v.Count > 65000 ? IndexFormat.UInt32 : IndexFormat.UInt16;
+        m.SetVertices(v);
+        m.SetColors(c);
+        m.SetIndices(idx, topology, 0);
+        m.RecalculateBounds();
+    }
+
+    // ---------- surface ----------
+
+    public static void AppendRibbon(List<Vector3> v, List<Color> c, List<int> idx, RoadSegment s,
+                                    System.Func<float, float, float> ground, Color color)
+    {
+        int n = s.points.Length;
+        if (n < 2) return;
+        float width = s.type.width;
+        float hw = width * 0.5f;
+        int across = Mathf.Max(2, Mathf.CeilToInt(width / 6f) + 1);
+        int start = v.Count;
+
+        for (int i = 0; i < n; i++)
+        {
+            Vector2 r = Right(s, i);
+            for (int k = 0; k < across; k++)
+            {
+                float off = -hw + width * k / (across - 1);
+                float x = s.points[i].x + r.x * off;
+                float z = s.points[i].z + r.y * off;
+                v.Add(new Vector3(x, ground(x, z), z));
+                c.Add(color);
+            }
+        }
+        for (int i = 0; i < n - 1; i++)
+        {
+            for (int k = 0; k < across - 1; k++)
+            {
+                int a = start + i * across + k;     // near, left
+                int b = a + 1;                      // near, right
+                int a2 = a + across;                // far, left
+                int b2 = b + across;                // far, right
+                idx.Add(a); idx.Add(a2); idx.Add(b2);
+                idx.Add(a); idx.Add(b2); idx.Add(b);
+            }
+        }
+    }
+
+    // The lit asphalt mesh of one segment.
+    public static void BuildSurface(RoadSegment s, System.Func<float, float, float> ground, Mesh mesh)
+    {
+        var v = new List<Vector3>();
+        var c = new List<Color>();
+        var idx = new List<int>();
+        AppendRibbon(v, c, idx, s, ground, Color.white);
+        Apply(mesh, v, c, idx, MeshTopology.Triangles);
+        mesh.RecalculateNormals();
+    }
+
+    // ---------- markings ----------
+
+    // Lane markings of one segment (the sidewalks are a separate raised 3D mesh, see BuildSidewalk).
+    public static void BuildMarks(RoadSegment s, System.Func<float, float, float> ground, Mesh mesh)
+    {
+        mesh.Clear();
+        RoadType t = s.type;
+        if (s.points.Length < 2) return;
+
+        var v = new List<Vector3>();
+        var c = new List<Color>();
+        var idx = new List<int>();
+
+        float hw = t.width * 0.5f;
+
+        // lane markings (keep junction areas plain)
+        float inset = Mathf.Min(hw * 0.6f, s.length * 0.25f);
+        float d0 = inset, d1 = s.length - inset;
+        if (t.marking != RoadMarking.None && d1 - d0 >= 1f)
+        {
+            switch (t.marking)
+            {
+                case RoadMarking.DashedCentre:
+                    Dashed(v, c, idx, s, ground, 0f, 0.18f, d0, d1, 3f, 5f, MarkWhite);
+                    break;
+
+                case RoadMarking.DoubleCentre:
+                    Strip(v, c, idx, s, ground, -0.18f, 0.12f, d0, d1, MarkYellow);
+                    Strip(v, c, idx, s, ground, 0.18f, 0.12f, d0, d1, MarkYellow);
+                    break;
+
+                case RoadMarking.LanesAndMedian:
+                    {
+                        float median = Mathf.Max(0f, t.median);
+                        if (median > 0.1f)
+                        {
+                            Strip(v, c, idx, s, ground, 0f, median, d0, d1, MedianColor);
+                            Strip(v, c, idx, s, ground, -median * 0.5f, 0.25f, d0, d1, MarkWhite);
+                            Strip(v, c, idx, s, ground, median * 0.5f, 0.25f, d0, d1, MarkWhite);
+                        }
+                        int perSide = Mathf.Max(1, t.lanes / 2);
+                        float laneWidth = (t.width - median) / (perSide * 2f);
+                        for (int side = -1; side <= 1; side += 2)
+                            for (int k = 1; k < perSide; k++)
+                                Dashed(v, c, idx, s, ground, side * (median * 0.5f + laneWidth * k), 0.15f, d0, d1, 3f, 5f, MarkWhite);
+                        Strip(v, c, idx, s, ground, -(hw - 0.5f), 0.2f, d0, d1, MarkWhite);
+                        Strip(v, c, idx, s, ground, hw - 0.5f, 0.2f, d0, d1, MarkWhite);
+                    }
+                    break;
+            }
+        }
+        if (v.Count == 0) return;
+        Apply(mesh, v, c, idx, MeshTopology.Triangles);
+    }
+
+    // ---------- 3D sidewalks and junction pads (lit meshes) ----------
+
+    public const float SidewalkHeight = 0.16f;
+
+    static void Tri(List<Vector3> v, List<int> idx, int a, int b, int c, Vector3 face)
+    {
+        Vector3 n = Vector3.Cross(v[b] - v[a], v[c] - v[a]);
+        if (Vector3.Dot(n, face) >= 0f) { idx.Add(a); idx.Add(b); idx.Add(c); }
+        else { idx.Add(a); idx.Add(c); idx.Add(b); }
+    }
+
+    static void QuadFace(List<Vector3> v, List<int> idx, int a, int b, int c, int d, Vector3 face)
+    {
+        Tri(v, idx, a, b, c, face);
+        Tri(v, idx, a, c, d, face);
+    }
+
+    // A raised pavement with a curb face on each side of the road. insetA / insetB shorten it at the two
+    // ends so it stops before a junction or corner instead of running across the other road.
+    public static void BuildSidewalk(RoadSegment s, System.Func<float, float, float> ground, Mesh mesh,
+                                     float insetA, float insetB)
+    {
+        mesh.Clear();
+        RoadType t = s.type;
+        if (t.sidewalk <= 0.05f || s.points.Length < 2) return;
+        float d0 = Mathf.Min(insetA, s.length * 0.4f);
+        float d1 = s.length - Mathf.Min(insetB, s.length * 0.4f);
+        if (d1 - d0 < 1f) return;
+
+        float hw = t.width * 0.5f, sw = t.sidewalk, H = SidewalkHeight;
+        int pieces = Mathf.Max(1, Mathf.CeilToInt((d1 - d0) / 2.5f));
+        var v = new List<Vector3>();
+        var idx = new List<int>();
+
+        for (int side = -1; side <= 1; side += 2)
+        {
+            int first = v.Count;
+            // 6 vertices per ring: curb face (bottom, top), pavement top (inner, outer), outer face (top, bottom)
+            for (int i = 0; i <= pieces; i++)
+            {
+                Vector2 pos, right;
+                Frame(s, Mathf.Lerp(d0, d1, i / (float)pieces), out pos, out right);
+                Vector2 p0 = pos + right * (side * hw);
+                Vector2 p1 = pos + right * (side * (hw + sw));
+                float g0 = ground(p0.x, p0.y), g1 = ground(p1.x, p1.y);
+                Vector3 a0 = new Vector3(p0.x, g0, p0.y), a1 = new Vector3(p0.x, g0 + H, p0.y);
+                Vector3 b1 = new Vector3(p1.x, g1 + H, p1.y), b0 = new Vector3(p1.x, g1 - 0.25f, p1.y);
+                v.Add(a0); v.Add(a1);
+                v.Add(a1); v.Add(b1);
+                v.Add(b1); v.Add(b0);
+            }
+            for (int i = 0; i < pieces; i++)
+            {
+                int r0 = first + i * 6, r1 = r0 + 6;
+                Vector2 pos, right;
+                Frame(s, Mathf.Lerp(d0, d1, (i + 0.5f) / pieces), out pos, out right);
+                Vector3 inward = new Vector3(-right.x * side, 0f, -right.y * side);
+                QuadFace(v, idx, r0, r0 + 1, r1 + 1, r1, inward);                  // curb face (towards the road)
+                QuadFace(v, idx, r0 + 2, r0 + 3, r1 + 3, r1 + 2, Vector3.up);      // pavement top
+                QuadFace(v, idx, r0 + 4, r0 + 5, r1 + 5, r1 + 4, -inward);         // outer face
+            }
+
+            // end caps, so the pavement is not hollow when you look at its end
+            for (int end = 0; end < 2; end++)
+            {
+                int r = first + (end == 0 ? 0 : pieces * 6);
+                Vector2 pos, right;
+                Frame(s, end == 0 ? d0 : d1, out pos, out right);
+                Vector3 fwd = new Vector3(-right.y, 0f, right.x) * (end == 0 ? -1f : 1f);
+                int n = v.Count;
+                v.Add(v[r]); v.Add(v[r + 1]); v.Add(v[r + 4]); v.Add(v[r + 5]);
+                QuadFace(v, idx, n, n + 1, n + 2, n + 3, fwd);
+            }
+        }
+        mesh.Clear();
+        mesh.indexFormat = v.Count > 65000 ? IndexFormat.UInt32 : IndexFormat.UInt16;
+        mesh.SetVertices(v);
+        mesh.SetTriangles(idx, 0);
+        mesh.RecalculateNormals();
+        mesh.RecalculateBounds();
+    }
+
+    // A round asphalt pad that fills the corner where roads meet.
+    public static void BuildPad(Vector2 center, float radius, System.Func<float, float, float> ground, Mesh mesh)
+    {
+        const int n = 28;
+        var v = new List<Vector3>();
+        var idx = new List<int>();
+        v.Add(new Vector3(center.x, ground(center.x, center.y) + 0.03f, center.y));
+        for (int k = 0; k < n; k++)
+        {
+            float a = k * Mathf.PI * 2f / n;
+            float x = center.x + Mathf.Cos(a) * radius, z = center.y + Mathf.Sin(a) * radius;
+            v.Add(new Vector3(x, ground(x, z) + 0.03f, z));
+        }
+        for (int k = 0; k < n; k++)
+            Tri(v, idx, 0, k + 1, (k + 1) % n + 1, Vector3.up);
+        mesh.Clear();
+        mesh.SetVertices(v);
+        mesh.SetTriangles(idx, 0);
+        mesh.RecalculateNormals();
+        mesh.RecalculateBounds();
+    }
+
+    // A flat strip along the road between two distances; offset is sideways from the centre line.
+    static void Strip(List<Vector3> v, List<Color> c, List<int> idx, RoadSegment s,
+                      System.Func<float, float, float> ground,
+                      float offset, float width, float from, float to, Color color)
+    {
+        int pieces = Mathf.Max(1, Mathf.CeilToInt((to - from) / 2.5f));
+        int start = v.Count;
+        for (int i = 0; i <= pieces; i++)
+        {
+            float d = Mathf.Lerp(from, to, i / (float)pieces);
+            Vector2 pos, right;
+            Frame(s, d, out pos, out right);
+            for (int side = -1; side <= 1; side += 2)
+            {
+                float o = offset + side * width * 0.5f;
+                float x = pos.x + right.x * o;
+                float z = pos.y + right.y * o;
+                v.Add(new Vector3(x, ground(x, z), z));
+                c.Add(color);
+            }
+        }
+        for (int i = 0; i < pieces; i++)
+        {
+            int a = start + i * 2;      // near left, near right, far left, far right
+            idx.Add(a); idx.Add(a + 2); idx.Add(a + 3);
+            idx.Add(a); idx.Add(a + 3); idx.Add(a + 1);
+        }
+    }
+
+    static void Dashed(List<Vector3> v, List<Color> c, List<int> idx, RoadSegment s,
+                       System.Func<float, float, float> ground,
+                       float offset, float width, float from, float to, float on, float off, Color color)
+    {
+        for (float d = from; d < to; d += on + off)
+        {
+            float e = Mathf.Min(d + on, to);
+            if (e - d < 0.3f) break;
+            Strip(v, c, idx, s, ground, offset, width, d, e, color);
+        }
+    }
+
+    // ---------- discs and lines (node markers, snap rings, grid) ----------
+
+    // A filled disc, or a ring when inner > 0, laid on the ground.
+    public static void AddDisc(List<Vector3> v, List<Color> c, List<int> idx, Vector2 center,
+                               float outer, float inner, Color color, System.Func<float, float, float> ground)
+    {
+        const int N = 20;
+        bool ring = inner > 0.01f;
+        int start = v.Count;
+        for (int i = 0; i < N; i++)
+        {
+            float a = i * Mathf.PI * 2f / N;
+            float cs = Mathf.Cos(a), sn = Mathf.Sin(a);
+            float x = center.x + cs * outer, z = center.y + sn * outer;
+            v.Add(new Vector3(x, ground(x, z), z));
+            c.Add(color);
+            if (ring)
+            {
+                x = center.x + cs * inner;
+                z = center.y + sn * inner;
+                v.Add(new Vector3(x, ground(x, z), z));
+                c.Add(color);
+            }
+        }
+        if (ring)
+        {
+            for (int i = 0; i < N; i++)
+            {
+                int a0 = start + i * 2, a1 = start + ((i + 1) % N) * 2;
+                idx.Add(a0); idx.Add(a1); idx.Add(a1 + 1);
+                idx.Add(a0); idx.Add(a1 + 1); idx.Add(a0 + 1);
+            }
+        }
+        else
+        {
+            int mid = v.Count;
+            v.Add(new Vector3(center.x, ground(center.x, center.y), center.y));
+            c.Add(color);
+            for (int i = 0; i < N; i++)
+            {
+                idx.Add(mid); idx.Add(start + i); idx.Add(start + (i + 1) % N);
+            }
+        }
+    }
+
+    // A line draped on the ground (for MeshTopology.Lines).
+    public static void AddLine(List<Vector3> v, List<Color> c, List<int> idx, Vector2 a, Vector2 b,
+                               Color color, float step, System.Func<float, float, float> ground)
+    {
+        int pieces = Mathf.Max(1, Mathf.CeilToInt(Vector2.Distance(a, b) / Mathf.Max(step, 0.5f)));
+        Vector2 prev = a;
+        for (int i = 1; i <= pieces; i++)
+        {
+            Vector2 q = Vector2.Lerp(a, b, i / (float)pieces);
+            int s = v.Count;
+            v.Add(new Vector3(prev.x, ground(prev.x, prev.y), prev.y));
+            v.Add(new Vector3(q.x, ground(q.x, q.y), q.y));
+            c.Add(color); c.Add(color);
+            idx.Add(s); idx.Add(s + 1);
+            prev = q;
+        }
+    }
+}
+
+===== FILE: Assets\Cityscape\Scripts\RoadSystem.cs =====
+
+using System.Collections.Generic;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+// Road building: click, click, click. Never drag (left drag still pans the map).
+//
+//   T            road mode on / off              1-4   pick a road type
+//   Tab          Straight <-> Curved             G     grid patch on / off
+//   Ctrl+Z       undo       Ctrl+Y (or Ctrl+Shift+Z)  redo
+//   Right-click or Esc   cancel the road you are drawing; press again to go back one menu level, then leave
+//
+// MENU: road mode first shows the road types, Junctions and Bulldoze. Pick a road type and a second row
+// asks for Straight or Curved. Junctions only lists names for now (they are added later).
+//
+//   Straight    click the start, move (live preview), click the end. It keeps going from the end point.
+//   Curved      if the road has a direction to follow (you continue a road, or start on a road end) one click
+//               places a smooth curve that leaves the start in that direction. A very sharp turn, or a start
+//               with no direction, uses the manual way: click the end, move the mouse to bend, click to confirm.
+//   Bulldoze    hover any road piece (turns red), click to remove it. It works on every road type.
+//
+// Points snap to grid corners (BuildingSystem.cellSize). Near an existing node you connect to it; on the
+// middle of a road you split it and a new node is inserted. Roads that CROSS another road are not allowed
+// (end on it instead to make a junction). The ring at the cursor is green when the road will connect and
+// yellow when it will float free. The preview is green when valid, red when not (the reason is shown).
+//
+// Roads reachable from the first road ("source") are drawn normally, unreachable ones are tinted red.
+// The top right shows "Networks: X (Y disconnected)".
+//
+// CityCamera adds this component automatically. The graph lives in RoadGraph.cs, meshes are built in
+// RoadMeshBuilder.cs and the road types are in RoadTypes.cs.
+public class RoadSystem : MonoBehaviour
+{
+    // ================= PARAMETERS =================
+    [Header("Road types (the table is in RoadTypes.cs)")]
+    public List<RoadType> types = RoadTypes.CreateDefaults();
+
+    [Header("Rules")]
+    [Tooltip("Metres between sampled points on a road. The road follows the ground at every sample.")]
+    public float sampleSpacing = 2.5f;
+    [Tooltip("Shortest road in metres (a wide road must also be at least minLengthPerWidth x its width).")]
+    public float minLength = 10f;
+    public float minLengthPerWidth = 0.75f;
+    public float maxLength = 2000f;
+    [Tooltip("Steepest road, as a fraction. 0.12 = 12 %.")]
+    public float maxGrade = 0.12f;
+    [Tooltip("Joins sharper than this many degrees show a warning (the road is still allowed).")]
+    public float minJoinAngle = 35f;
+    [Tooltip("How close to the edge of the map you may build, in metres.")]
+    public float mapEdgeMargin = 100f;
+    [Tooltip("The bend handle snaps to this many metres. 0 = no snapping.")]
+    public float controlSnap = 1f;
+    [Tooltip("How often the road is checked for water, in metres.")]
+    public float waterCheckSpacing = 5f;
+
+    [Header("Snapping")]
+    [Tooltip("Within this many metres of a node you connect to it (more when zoomed out).")]
+    public float nodeSnapRadius = 8f;
+    [Tooltip("Extra metres around a road's edge in which you still snap onto it.")]
+    public float segmentSnapPadding = 2f;
+
+    [Header("Grid patch")]
+    [Tooltip("The grid is only drawn this many cells around the cursor, never over the whole map.")]
+    public int gridRadiusCells = 14;
+    public bool showGrid = true;
+
+    [Header("Curved tool")]
+    [Tooltip("Curves that turn more than this many degrees away from the road's direction use the manual bend instead.")]
+    public float curveMaxAngle = 75f;
+
+    [Header("Junctions (names only for now)")]
+    public string[] junctionNames = { "Roundabout", "T-Junction", "4-Way", "Highway Ramp" };
+
+    [Header("Undo")]
+    public int maxUndo = 200;
+    // ===============================================
+
+    [HideInInspector] public Terrain terrain;
+    [HideInInspector] public Camera cam;
+    [HideInInspector] public BuildingSystem building;
+
+    public static RoadSystem Instance { get; private set; }
+    public static bool ModeActive { get; private set; }
+    public RoadGraph Graph { get { return graph; } }
+
+    enum Cat { None, Road, Junction, Bulldoze }
+
+    struct Snap
+    {
+        public Vector2 pos;
+        public RoadNode node;      // snapped onto an existing node
+        public RoadSegment seg;    // snapped onto the middle of a road
+        public float t;            // where on that road (Bezier parameter)
+        public int Kind { get { return node != null ? 2 : (seg != null ? 1 : 0); } }
+    }
+
+    class Eval
+    {
+        public bool valid;
+        public string reason, warning;
+        public RoadSegment seg;
+        public float length, cost;
+        public Snap a, b;
+    }
+
+    class SegView
+    {
+        public GameObject root, marks, walk;
+        public Mesh surfaceMesh, marksMesh, walkMesh;
+        public MeshRenderer surfaceRenderer, marksRenderer, walkRenderer;
+        public bool bad;
+        public int degA, degB;   // how many roads met at each end when the marks were built
+    }
+
+    RoadGraph graph;
+    System.Func<float, float, float> groundFn;
+
+    // state of the tool
+    Cat cat = Cat.None;                // what the menu has selected
+    bool curvedShape;                  // Road: false = Straight, true = Curved
+    bool shapeChosen;                  // the player has picked Straight or Curved
+    int junctionPick = -1;
+    bool bendMode;                     // Curved with no direction to follow: bend by hand
+    int typeIndex;
+    int stage;                         // 0 pick start, 1 start placed, 2 (manual curve) end placed, bend and confirm
+    Snap startSnap, endSnap;
+    Vector2 chainDir;                  // direction the road we just built is heading (for the next piece)
+    bool chainValid;
+    bool leftOnMap, rightOnMap;
+    Vector2 leftStart, rightStart;
+
+    readonly List<RoadCommand> undoStack = new List<RoadCommand>();
+    readonly List<RoadCommand> redoStack = new List<RoadCommand>();
+    readonly Dictionary<int, SegView> views = new Dictionary<int, SegView>();
+    readonly Dictionary<RoadType, Material[]> surfaceMats = new Dictionary<RoadType, Material[]>();
+
+    // objects and materials
+    Transform surfaceRoot, marksRoot;
+    readonly Dictionary<Color, Material> litCache = new Dictionary<Color, Material>();
+    readonly List<GameObject> junctionObjects = new List<GameObject>();
+    readonly List<Mesh> junctionMeshes = new List<Mesh>();
+    int junctionVersion = -1;
+    Material[] walkMats;
+    GameObject previewObject, gridObject, guideObject, nodeObject;
+    Mesh previewMesh, gridMesh, guideMesh, nodeMesh;
+    Material marksMaterial, marksBadMaterial, gridMaterial, nodeMaterial, previewMaterial, guideMaterial;
+
+    // preview cache
+    int previewKey = int.MinValue;
+    Eval eval;
+    RoadSegment hoveredSegment;
+    string infoText, reasonText, warnText;
+
+    // grid and nodes
+    int gridCX = int.MinValue, gridCZ = int.MinValue;
+    bool gridDirty = true, nodesDirty = true;
+    int nodeVersion = -1;
+    float nodeRadiusBuilt = -1f;
+
+    // camera distance (for the lift above the ground and the size of the markers)
+    float viewDist = 500f;
+    float markerRadius = 3f;
+
+    // scratch lists
+    readonly List<Vector3> tv = new List<Vector3>(), gv = new List<Vector3>();
+    readonly List<Color> tc = new List<Color>(), gc = new List<Color>();
+    readonly List<int> ti = new List<int>(), gi = new List<int>();
+
+    static readonly Color Good = new Color(0.25f, 0.95f, 0.45f, 0.55f);
+    static readonly Color Bad = new Color(1f, 0.3f, 0.25f, 0.55f);
+    static readonly Color Neutral = new Color(0.8f, 0.9f, 1f, 0.35f);
+    static readonly Color Remove = new Color(1f, 0.2f, 0.15f, 0.6f);
+    static readonly Color ConnectRing = new Color(0.25f, 0.95f, 0.45f, 0.95f);
+    static readonly Color FreeRing = new Color(1f, 0.85f, 0.2f, 0.95f);
+
+    // toolbar layout (1080-tall virtual pixels, same as MenuUI). It sits right above the building bar.
+    const float TypeW = 250f, ToolW = 200f, BtnH = 56f, BtnGap = 8f, BarPad = 12f;
+
+    // ---------- Setup ----------
+
+    void Start()
+    {
+        if (terrain == null)
+        {
+            var go = GameObject.Find("Terrain");
+            if (go != null) terrain = go.GetComponent<Terrain>();
+        }
+        if (cam == null) cam = Camera.main;
+        if (building == null) building = FindFirstObjectByType<BuildingSystem>();
+
+        Instance = this;
+        graph = new RoadGraph();
+        RoadGraph.Current = graph;
+        groundFn = Ground;
+
+        Shader overlay = Resources.Load<Shader>("CityscapeRoadOverlay");
+        if (overlay == null || !overlay.isSupported) overlay = Shader.Find("Sprites/Default");
+        marksMaterial = new Material(overlay) { renderQueue = 3000 };
+        marksBadMaterial = new Material(overlay) { renderQueue = 3000, color = new Color(1f, 0.55f, 0.5f, 1f) };
+        gridMaterial = new Material(overlay) { renderQueue = 3004 };
+        nodeMaterial = new Material(overlay) { renderQueue = 3006 };
+        previewMaterial = new Material(overlay) { renderQueue = 3008 };
+        guideMaterial = new Material(overlay) { renderQueue = 3009 };
+
+        surfaceRoot = new GameObject("Roads").transform;
+        marksRoot = new GameObject("Road markings").transform;
+
+        previewMesh = new Mesh { name = "Road preview" };
+        gridMesh = new Mesh { name = "Road grid patch" };
+        guideMesh = new Mesh { name = "Road bend guides" };
+        nodeMesh = new Mesh { name = "Road nodes" };
+        previewObject = MakeOverlay("Road preview", previewMesh, previewMaterial);
+        gridObject = MakeOverlay("Road grid patch", gridMesh, gridMaterial);
+        guideObject = MakeOverlay("Road bend guides", guideMesh, guideMaterial);
+        nodeObject = MakeOverlay("Road nodes", nodeMesh, nodeMaterial);
+        HideOverlays();
+    }
+
+    void OnDestroy()
+    {
+        if (RoadGraph.Current == graph) RoadGraph.Current = null;
+        if (Instance == this) Instance = null;
+        ModeActive = false;
+    }
+
+    GameObject MakeOverlay(string name, Mesh mesh, Material mat)
+    {
+        var go = new GameObject(name);
+        go.AddComponent<MeshFilter>().sharedMesh = mesh;
+        var mr = go.AddComponent<MeshRenderer>();
+        mr.sharedMaterial = mat;
+        mr.shadowCastingMode = ShadowCastingMode.Off;
+        mr.receiveShadows = false;
+        return go;
+    }
+
+    float Ground(float x, float z) { return building.Ground(x, z); }
+
+    // Called by BuildingSystem when a building tool starts, so the two modes never run together.
+    public static void Close()
+    {
+        if (Instance != null) Instance.SetRoadMode(false);
+    }
+
+    void SetRoadMode(bool on)
+    {
+        if (ModeActive == on) return;
+        ModeActive = on;
+        cat = Cat.None;
+        shapeChosen = false;
+        junctionPick = -1;
+        CancelDrawing();
+        gridDirty = true;
+        nodesDirty = true;
+        if (!on) HideOverlays();
+    }
+
+    void PickType(int i)
+    {
+        typeIndex = i;
+        cat = Cat.Road;
+        junctionPick = -1;
+        CancelDrawing();
+    }
+
+    void PickCategory(Cat c)
+    {
+        cat = c;
+        junctionPick = -1;
+        CancelDrawing();
+    }
+
+    void PickShape(bool curved)
+    {
+        cat = Cat.Road;
+        curvedShape = curved;
+        shapeChosen = true;
+        CancelDrawing();
+    }
+
+    void BackToMenu()
+    {
+        cat = Cat.None;
+        shapeChosen = false;
+        junctionPick = -1;
+        CancelDrawing();
+    }
+
+    void CancelDrawing()
+    {
+        stage = 0;
+        chainValid = false;
+        eval = null;
+        previewKey = int.MinValue;
+        if (previewObject != null) previewObject.SetActive(false);
+        if (guideObject != null) guideObject.SetActive(false);
+    }
+
+    void HideOverlays()
+    {
+        if (previewObject != null) previewObject.SetActive(false);
+        if (gridObject != null) gridObject.SetActive(false);
+        if (guideObject != null) guideObject.SetActive(false);
+        if (nodeObject != null) nodeObject.SetActive(false);
+    }
+
+    // ---------- Per-frame logic ----------
+
+    void Update()
+    {
+        if (cam == null || terrain == null || building == null || graph == null || types.Count == 0) return;
+        typeIndex = Mathf.Clamp(typeIndex, 0, types.Count - 1);
+        UpdateLift();
+        if (PauseMenu.IsOpen) { HideOverlays(); return; }
+
+        if (!ModeActive)
+        {
+            HideOverlays();
+            if (!BuildingSystem.ModeActive && GameInput.RoadPressed())
+                SetRoadMode(true);
+            return;
+        }
+        if (BuildingSystem.ModeActive) { SetRoadMode(false); return; }
+
+        // keys
+        int n = GameInput.NumberKey();
+        if (n >= 1 && n <= types.Count) PickType(n - 1);
+        if (GameInput.RoadPressed()) { SetRoadMode(false); return; }
+        if (GameInput.TabPressed() && cat == Cat.Road) PickShape(shapeChosen ? !curvedShape : false);
+        if (GameInput.GridPressed()) { showGrid = !showGrid; gridDirty = true; }
+        if (GameInput.UndoPressed()) Undo();
+        if (GameInput.RedoPressed()) Redo();
+        if (GameInput.EscapePressed())
+        {
+            BuildingSystem.EscapeHandledFrame = Time.frameCount;   // so Esc does not open the pause menu
+            if (stage > 0) CancelDrawing();
+            else if (cat != Cat.None) BackToMenu();
+            else { SetRoadMode(false); return; }
+        }
+
+        // A short press-and-release is a click; moving the mouse in between makes it a drag (map pan / orbit).
+        Vector2 mp = GameInput.MousePosition;
+        bool overUI = OverUI(mp);
+        if (GameInput.LeftPressed()) { leftOnMap = !overUI; leftStart = mp; }
+        if (GameInput.RightPressed()) { rightOnMap = !overUI; rightStart = mp; }
+        bool leftClick = false, rightClick = false;
+        if (GameInput.LeftReleased())
+        {
+            leftClick = leftOnMap && (mp - leftStart).sqrMagnitude < 64f;
+            leftOnMap = false;
+        }
+        if (GameInput.RightReleased())
+        {
+            rightClick = rightOnMap && (mp - rightStart).sqrMagnitude < 64f;
+            rightOnMap = false;
+        }
+        if (rightClick)
+        {
+            if (stage > 0) CancelDrawing();
+            else if (cat != Cat.None) BackToMenu();
+            else { SetRoadMode(false); return; }
+        }
+
+        Vector3 gp = Vector3.zero;
+        bool hasGround = !overUI && building.GroundRay(cam.ScreenPointToRay(mp), out gp);
+        if (!hasGround)
+        {
+            previewObject.SetActive(false);
+            gridObject.SetActive(false);
+            guideObject.SetActive(false);
+            UpdateNodes();
+            return;
+        }
+
+        if (cat == Cat.Bulldoze) UpdateBulldoze(gp, leftClick);
+        else if (cat == Cat.Road && shapeChosen) UpdateDraw(gp, leftClick);
+        else
+        {
+            previewObject.SetActive(false);
+            gridObject.SetActive(false);
+            guideObject.SetActive(false);
+        }
+        UpdateNodes();
+    }
+
+    // Roads and markers sit a little above the ground, more when the camera is far away.
+    void UpdateLift()
+    {
+        if (surfaceRoot == null) return;
+        if ((Time.frameCount & 3) == 0)
+        {
+            Vector3 p;
+            viewDist = building.GroundRay(new Ray(cam.transform.position, cam.transform.forward), out p)
+                ? Vector3.Distance(cam.transform.position, p) : 500f;
+        }
+        float lift = Mathf.Round(Mathf.Clamp(viewDist * 0.0012f, 0.2f, 4f) * 4f) / 4f;
+        surfaceRoot.position = new Vector3(0f, lift, 0f);
+        marksRoot.position = new Vector3(0f, lift + Mathf.Max(0.04f, lift * 0.5f), 0f);
+        float over = lift * 2f + 0.1f;
+        gridObject.transform.position = new Vector3(0f, over, 0f);
+        nodeObject.transform.position = new Vector3(0f, over, 0f);
+        previewObject.transform.position = new Vector3(0f, over, 0f);
+        guideObject.transform.position = new Vector3(0f, over, 0f);
+        markerRadius = Mathf.Round(Mathf.Clamp(viewDist * 0.006f, 2.5f, 30f) * 2f) / 2f;
+    }
+
+    // ---------- Snapping ----------
+
+    Snap MakeSnap(Vector3 gp)
+    {
+        Vector2 p = new Vector2(gp.x, gp.z);
+        float r = Mathf.Max(nodeSnapRadius, viewDist * 0.01f);
+        var s = new Snap();
+
+        RoadNode node = graph.FindNode(p, r);
+        if (node != null) { s.pos = node.Plan; s.node = node; return s; }
+
+        float t, dist;
+        RoadSegment seg = graph.FindSegment(p, segmentSnapPadding, out t, out dist);
+        if (seg != null)
+        {
+            Vector2 q = seg.PlanPoint(t);
+            RoadNode a = graph.nodes[seg.nodeA], b = graph.nodes[seg.nodeB];
+            if (Vector2.Distance(q, a.Plan) <= r) { s.pos = a.Plan; s.node = a; return s; }
+            if (Vector2.Distance(q, b.Plan) <= r) { s.pos = b.Plan; s.node = b; return s; }
+            s.pos = q;
+            s.seg = seg;
+            s.t = t;
+            return s;
+        }
+
+        float c = building.cellSize;
+        s.pos = new Vector2(Mathf.Round(p.x / c) * c, Mathf.Round(p.y / c) * c);
+        return s;
+    }
+
+    Vector2 SnapControl(Vector3 gp)
+    {
+        if (controlSnap <= 0.01f) return new Vector2(gp.x, gp.z);
+        return new Vector2(Mathf.Round(gp.x / controlSnap) * controlSnap, Mathf.Round(gp.z / controlSnap) * controlSnap);
+    }
+
+    // ---------- Drawing (Straight and Curved tools) ----------
+
+    // Which way the new road leaves its start point (the road we just built, or the existing road
+    // end we started on). `toward` is where the mouse is, to pick the best arm at a junction.
+    bool StartDirection(Vector2 toward, out Vector2 dir)
+    {
+        dir = Vector2.zero;
+        if (chainValid) { dir = chainDir; return true; }
+        if (startSnap.node == null) return false;
+        float best = 181f;
+        bool found = false;
+        for (int i = 0; i < startSnap.node.segmentIds.Count; i++)
+        {
+            Vector2 outward = -graph.segments[startSnap.node.segmentIds[i]].TangentAwayFrom(startSnap.node.id);
+            float ang = Vector2.Angle(outward, toward);
+            if (ang < best) { best = ang; dir = outward; found = true; }
+        }
+        return found;
+    }
+
+    // The Curved tool. With a direction to follow, the curve leaves the start along it and ends
+    // symmetrically at the end point (one click). Without one, or for a very sharp turn, we use the
+    // manual bend (bend = true).
+    void CurveFrom(Vector2 a, Vector2 b, out bool curved, out Vector2 control, out bool bend)
+    {
+        curved = false;
+        control = Vector2.zero;
+        bend = false;
+        Vector2 ab = b - a;
+        float len = ab.magnitude;
+        if (len < 1f) return;
+        Vector2 dir;
+        if (!StartDirection(ab, out dir)) { bend = true; return; }
+        float ang = Vector2.Angle(dir, ab);
+        if (ang > curveMaxAngle) { bend = true; return; }
+        control = a + dir * (len / (2f * Mathf.Cos(ang * Mathf.Deg2Rad)));
+        curved = true;
+    }
+
+    void UpdateDraw(Vector3 gp, bool click)
+    {
+        Snap hover = MakeSnap(gp);
+        UpdateGrid(gp);
+        previewObject.SetActive(true);
+
+        bool curved = false, bend = false;
+        Vector2 control = Vector2.zero;
+        if (stage == 1 && curvedShape) CurveFrom(startSnap.pos, hover.pos, out curved, out control, out bend);
+        else if (stage == 2) { curved = true; control = SnapControl(gp); }
+        bendMode = stage == 1 && bend;
+
+        int key = System.HashCode.Combine(stage, curvedShape ? 1 : 0, typeIndex, graph.version, hover.pos, control, hover.Kind, bend);
+        if (key != previewKey)
+        {
+            previewKey = key;
+            RefreshPreview(hover, curved, control, bend);
+        }
+        if (click) HandleDrawClick(hover, curved, control, bend);
+    }
+
+    void HandleDrawClick(Snap hover, bool curved, Vector2 control, bool bend)
+    {
+        if (stage == 0)
+        {
+            startSnap = hover;
+            chainValid = false;
+            stage = 1;
+            previewKey = int.MinValue;
+            return;
+        }
+        if (stage == 1)
+        {
+            if (curvedShape && bend)
+            {
+                // manual curve: choose the end point first, then bend
+                if (Vector2.Distance(startSnap.pos, hover.pos) >= building.cellSize &&
+                    !(startSnap.node != null && startSnap.node == hover.node))
+                {
+                    endSnap = hover;
+                    stage = 2;
+                    previewKey = int.MinValue;
+                }
+                return;
+            }
+            if (eval != null && eval.valid) Commit(eval, curved, control);
+            return;
+        }
+        if (eval != null && eval.valid) Commit(eval, true, control);
+    }
+
+    RoadSegment TempSegment(RoadType t, Vector2 a, Vector2 b, bool curved, Vector2 control)
+    {
+        var s = new RoadSegment
+        {
+            type = t,
+            shape = curved ? RoadShape.Curved : RoadShape.Straight,
+            posA = a,
+            posB = b,
+            control = control
+        };
+        s.Rebuild(groundFn, sampleSpacing);
+        return s;
+    }
+
+    void RefreshPreview(Snap hover, bool curved, Vector2 control, bool bend)
+    {
+        RoadType t = types[typeIndex];
+        eval = null;
+        reasonText = null;
+        warnText = null;
+        infoText = t.name + "   " + t.width.ToString("0") + " m wide" + (t.sidewalk > 0f ? " + sidewalks" : "") + ", " + t.lanes +
+                   (t.lanes == 1 ? " lane" : " lanes") + ", " + t.speedLimit.ToString("0") + " km/h, $" + t.costPerMetre.ToString("0") + " per m";
+        tv.Clear(); tc.Clear(); ti.Clear();
+        gv.Clear(); gc.Clear(); gi.Clear();
+        float r = markerRadius;
+        bool guides = false;
+
+        if (stage >= 1) AddMarker(startSnap, r);
+
+        if (stage == 1 && bend)
+        {
+            // Manual curve: just a guide line until the end point is chosen.
+            RoadSegment tmp = TempSegment(t, startSnap.pos, hover.pos, false, Vector2.zero);
+            if (tmp.length > 0.5f) RoadMeshBuilder.AppendRibbon(tv, tc, ti, tmp, groundFn, Neutral);
+            if (Vector2.Distance(startSnap.pos, hover.pos) < building.cellSize)
+                reasonText = "Too close to the start point";
+        }
+        else if (stage >= 1)
+        {
+            Snap end = stage == 2 ? endSnap : hover;
+            eval = Evaluate(startSnap, end, curved, control);
+            if (eval.seg.length > 0.5f)
+                RoadMeshBuilder.AppendRibbon(tv, tc, ti, eval.seg, groundFn, eval.valid ? Good : Bad);
+            reasonText = eval.reason;
+            warnText = eval.warning;
+            infoText += "   " + (curved ? "Curved" : "Straight") + "   Length " + eval.length.ToString("0") + " m   Cost $" + eval.cost.ToString("N0");
+            if (stage == 2)
+            {
+                RoadMeshBuilder.AddDisc(tv, tc, ti, control, r * 0.8f, 0f, Color.white, groundFn);
+                RoadMeshBuilder.AddLine(gv, gc, gi, startSnap.pos, control, new Color(1f, 1f, 1f, 0.6f), 8f, groundFn);
+                RoadMeshBuilder.AddLine(gv, gc, gi, control, endSnap.pos, new Color(1f, 1f, 1f, 0.6f), 8f, groundFn);
+                guides = true;
+            }
+        }
+
+        AddMarker(stage == 2 ? endSnap : hover, r);
+        RoadMeshBuilder.Apply(previewMesh, tv, tc, ti, MeshTopology.Triangles);
+        RoadMeshBuilder.Apply(guideMesh, gv, gc, gi, MeshTopology.Lines);
+        guideObject.SetActive(guides);
+    }
+
+    // Snap ring: green = will connect, yellow = free-floating.
+    void AddMarker(Snap s, float r)
+    {
+        RoadMeshBuilder.AddDisc(tv, tc, ti, s.pos, r, r * 0.6f, s.Kind > 0 ? ConnectRing : FreeRing, groundFn);
+    }
+
+    // ---------- Checking a road ----------
+
+    Eval Evaluate(Snap a, Snap b, bool curved, Vector2 control)
+    {
+        RoadType t = types[typeIndex];
+        var e = new Eval { a = a, b = b };
+        RoadSegment seg = TempSegment(t, a.pos, b.pos, curved, control);
+        e.seg = seg;
+        e.length = seg.length;
+        e.cost = seg.length * t.costPerMetre;
+        float hw = t.FullWidth * 0.5f;   // asphalt + sidewalks
+        int n = seg.points.Length;
+
+        if (a.node != null && a.node == b.node) { e.reason = "Start and end are the same point"; return e; }
+        if (a.seg != null && a.seg == b.seg) { e.reason = "Start and end are on the same road piece"; return e; }
+
+        float minLen = Mathf.Max(minLength, t.width * minLengthPerWidth);
+        if (Vector2.Distance(a.pos, b.pos) < 0.5f || seg.length < minLen)
+        { e.reason = "Too short (" + seg.length.ToString("0") + " m, needs " + minLen.ToString("0") + " m)"; return e; }
+        if (seg.length > maxLength)
+        { e.reason = "Too long (max " + maxLength.ToString("0") + " m)"; return e; }
+
+        // inside the map?
+        Vector3 tp = terrain.transform.position;
+        Vector3 ts = terrain.terrainData.size;
+        float minX = tp.x + mapEdgeMargin + hw, maxX = tp.x + ts.x - mapEdgeMargin - hw;
+        float minZ = tp.z + mapEdgeMargin + hw, maxZ = tp.z + ts.z - mapEdgeMargin - hw;
+        for (int i = 0; i < n; i++)
+        {
+            Vector3 p = seg.points[i];
+            if (p.x < minX || p.x > maxX || p.z < minZ || p.z > maxZ) { e.reason = "Outside the map"; return e; }
+        }
+
+        // curve sharpness
+        if (curved)
+        {
+            float radius = RoadMath.MinRadius(seg.posA, seg.control, seg.posB);
+            if (radius < t.minRadius)
+            { e.reason = "Curve too sharp (radius " + radius.ToString("0") + " m, needs " + t.minRadius.ToString("0") + " m)"; return e; }
+        }
+
+        // steepness, measured over about 10 m so small bumps do not count
+        int window = Mathf.Min(Mathf.Max(1, Mathf.RoundToInt(10f / Mathf.Max(sampleSpacing, 0.5f))), n - 1);
+        float worst = 0f;
+        for (int i = 0; i + window < n; i++)
+        {
+            float run = Vector2.Distance(RoadMath.P2(seg.points[i]), RoadMath.P2(seg.points[i + window]));
+            if (run > 1f) worst = Mathf.Max(worst, Mathf.Abs(seg.points[i + window].y - seg.points[i].y) / run);
+        }
+        if (worst > maxGrade)
+        { e.reason = "Too steep (" + (worst * 100f).ToString("0") + " %, max " + (maxGrade * 100f).ToString("0") + " %)"; return e; }
+
+        // water (the centre line and both edges)
+        int stride = Mathf.Max(1, Mathf.RoundToInt(waterCheckSpacing / Mathf.Max(sampleSpacing, 0.5f)));
+        for (int i = 0; i < n; i += stride)
+        {
+            Vector2 r = RoadMeshBuilder.Right(seg, i);
+            for (int side = -1; side <= 1; side++)
+            {
+                float x = seg.points[i].x + r.x * hw * side;
+                float z = seg.points[i].z + r.y * hw * side;
+                float h = building.Ground(x, z);
+                if (h < building.minGroundHeight || building.IsWater(x, z, h))
+                { e.reason = "Needs a bridge (not available yet)"; return e; }
+            }
+        }
+
+        // buildings: footprint and the free space around it
+        foreach (var pb in BuildingSystem.All)
+        {
+            if (pb == null) continue;
+            float c = pb.cellSize;
+            int g = pb.clearance;
+            Vector2 mn = new Vector2((pb.cellX - g) * c, (pb.cellZ - g) * c);
+            Vector2 mx = new Vector2((pb.cellX + pb.width + g) * c, (pb.cellZ + pb.depth + g) * c);
+            if (RoadMath.PolylineHitsRect(seg.points, hw, mn, mx))
+            { e.reason = "Overlaps a building (or the free space around it)"; return e; }
+        }
+
+        // other roads (crossing is blocked: end on a road to make a junction)
+        foreach (var other in graph.segments.Values)
+        {
+            if (IsTouching(other, a) || IsTouching(other, b)) continue;
+            float need = (hw + other.type.FullWidth * 0.5f) * 0.9f;
+            if (seg.boundsMax.x + need < other.boundsMin.x || seg.boundsMin.x - need > other.boundsMax.x ||
+                seg.boundsMax.y + need < other.boundsMin.y || seg.boundsMin.y - need > other.boundsMax.y)
+                continue;
+            if (RoadMath.PolylineDistance(seg.points, 2, other.points, need) < need)
+            { e.reason = "Crosses or touches another road (end on it to connect)"; return e; }
+        }
+
+        // the same road twice
+        if (a.node != null && b.node != null)
+        {
+            for (int i = 0; i < a.node.segmentIds.Count; i++)
+            {
+                RoadSegment o = graph.segments[a.node.segmentIds[i]];
+                bool same = (o.nodeA == a.node.id && o.nodeB == b.node.id) || (o.nodeB == a.node.id && o.nodeA == b.node.id);
+                if (same && Vector2.Distance(o.PlanPoint(0.5f), seg.PlanPoint(0.5f)) < 3f)
+                { e.reason = "A road already exists here"; return e; }
+            }
+        }
+
+        e.warning = JoinWarning(seg, a, b);
+        e.valid = true;
+        return e;
+    }
+
+    // A road that connects at a snap point is allowed to share space with the roads there.
+    static bool IsTouching(RoadSegment other, Snap s)
+    {
+        if (s.seg != null && s.seg == other) return true;
+        return s.node != null && (other.nodeA == s.node.id || other.nodeB == s.node.id);
+    }
+
+    string JoinWarning(RoadSegment seg, Snap a, Snap b)
+    {
+        int n = seg.points.Length;
+        if (n < 2) return null;
+        Vector2 dirStart = RoadMath.P2(seg.points[1] - seg.points[0]).normalized;
+        Vector2 dirEnd = RoadMath.P2(seg.points[n - 2] - seg.points[n - 1]).normalized;
+        float worst = Mathf.Min(JoinAngle(a, dirStart), JoinAngle(b, dirEnd));
+        return worst < minJoinAngle ? "Very sharp join (" + worst.ToString("0") + " degrees)" : null;
+    }
+
+    float JoinAngle(Snap s, Vector2 dir)
+    {
+        float best = 180f;
+        if (s.node != null)
+        {
+            for (int i = 0; i < s.node.segmentIds.Count; i++)
+                best = Mathf.Min(best, Vector2.Angle(dir, graph.segments[s.node.segmentIds[i]].TangentAwayFrom(s.node.id)));
+        }
+        else if (s.seg != null)
+        {
+            Vector2 tg = s.seg.PlanTangent(s.t);
+            best = Mathf.Min(Vector2.Angle(dir, tg), Vector2.Angle(dir, -tg));
+        }
+        return best;
+    }
+
+    // ---------- Placing, splitting, removing ----------
+
+    void Commit(Eval e, bool curved, Vector2 control)
+    {
+        var cmd = new RoadCommand();
+        RoadNode na = ResolveNode(cmd, e.a);
+        RoadNode nb = ResolveNode(cmd, e.b);
+        RoadSegment s = graph.NewSegment(types[typeIndex], na, nb,
+            curved ? RoadShape.Curved : RoadShape.Straight, control, groundFn, sampleSpacing);
+        cmd.AddSegment(s);
+        Execute(cmd);
+
+        // keep going from the end point, heading the same way the road we just built was heading
+        startSnap = new Snap { pos = nb.Plan, node = nb };
+        chainDir = -s.TangentAwayFrom(nb.id);
+        chainValid = true;
+        stage = 1;
+        previewKey = int.MinValue;
+    }
+
+    RoadNode ResolveNode(RoadCommand cmd, Snap s)
+    {
+        if (s.node != null) return s.node;
+        if (s.seg != null) return SplitSegment(cmd, s.seg, s.t);
+        var n = graph.NewNode(new Vector3(s.pos.x, Ground(s.pos.x, s.pos.y), s.pos.y));
+        cmd.AddNode(n);
+        return n;
+    }
+
+    // Cuts a road in two at parameter t and puts a node there (a curve is cut exactly, in two curves).
+    RoadNode SplitSegment(RoadCommand cmd, RoadSegment s, float t)
+    {
+        Vector2 p = s.PlanPoint(t);
+        var node = graph.NewNode(new Vector3(p.x, Ground(p.x, p.y), p.y));
+        cmd.AddNode(node);
+        RoadNode a = graph.nodes[s.nodeA], b = graph.nodes[s.nodeB];
+        Vector2 c1 = Vector2.zero, c2 = Vector2.zero;
+        if (s.shape == RoadShape.Curved)
+        {
+            c1 = Vector2.Lerp(s.posA, s.control, t);
+            c2 = Vector2.Lerp(s.control, s.posB, t);
+        }
+        cmd.RemoveSegment(s);
+        cmd.AddSegment(graph.NewSegment(s.type, a, node, s.shape, c1, groundFn, sampleSpacing));
+        cmd.AddSegment(graph.NewSegment(s.type, node, b, s.shape, c2, groundFn, sampleSpacing));
+        return node;
+    }
+
+    void UpdateBulldoze(Vector3 gp, bool click)
+    {
+        gridObject.SetActive(false);
+        guideObject.SetActive(false);
+        float t, d;
+        RoadSegment hit = graph.FindSegment(new Vector2(gp.x, gp.z), segmentSnapPadding + viewDist * 0.004f, out t, out d);
+        int key = System.HashCode.Combine(hit != null ? hit.id : -1, graph.version, 77);
+        if (key != previewKey)
+        {
+            previewKey = key;
+            hoveredSegment = hit;
+            reasonText = null;
+            warnText = null;
+            tv.Clear(); tc.Clear(); ti.Clear();
+            if (hit != null)
+            {
+                RoadMeshBuilder.AppendRibbon(tv, tc, ti, hit, groundFn, Remove);
+                infoText = "Remove " + hit.type.name + " (" + hit.length.ToString("0") + " m)";
+            }
+            else
+            {
+                infoText = "Bulldoze: hover a road";
+            }
+            RoadMeshBuilder.Apply(previewMesh, tv, tc, ti, MeshTopology.Triangles);
+        }
+        previewObject.SetActive(hoveredSegment != null);
+
+        if (click && hoveredSegment != null)
+        {
+            var cmd = new RoadCommand();
+            RoadNode a = graph.nodes[hoveredSegment.nodeA], b = graph.nodes[hoveredSegment.nodeB];
+            cmd.RemoveSegment(hoveredSegment);
+            if (a.segmentIds.Count == 1) cmd.RemoveNode(a);
+            if (b.segmentIds.Count == 1) cmd.RemoveNode(b);
+            hoveredSegment = null;
+            previewKey = int.MinValue;
+            Execute(cmd);
+        }
+    }
+
+    // ---------- Undo / redo ----------
+
+    void Execute(RoadCommand cmd)
+    {
+        cmd.Do(graph);
+        undoStack.Add(cmd);
+        if (undoStack.Count > maxUndo) undoStack.RemoveAt(0);
+        redoStack.Clear();
+        SyncViews();
+        nodesDirty = true;
+    }
+
+    void Undo()
+    {
+        if (undoStack.Count == 0) return;
+        RoadCommand cmd = undoStack[undoStack.Count - 1];
+        undoStack.RemoveAt(undoStack.Count - 1);
+        cmd.Undo(graph);
+        redoStack.Add(cmd);
+        AfterHistory();
+    }
+
+    void Redo()
+    {
+        if (redoStack.Count == 0) return;
+        RoadCommand cmd = redoStack[redoStack.Count - 1];
+        redoStack.RemoveAt(redoStack.Count - 1);
+        cmd.Do(graph);
+        undoStack.Add(cmd);
+        AfterHistory();
+    }
+
+    void AfterHistory()
+    {
+        hoveredSegment = null;
+        CancelDrawing();
+        SyncViews();
+        nodesDirty = true;
+    }
+
+    // ---------- Road meshes ----------
+
+    // Makes the road objects match the graph: removes old ones, builds new ones, tints unreachable roads red.
+    void SyncViews()
+    {
+        var dead = new List<int>();
+        foreach (var kv in views)
+            if (!graph.segments.ContainsKey(kv.Key)) dead.Add(kv.Key);
+        for (int i = 0; i < dead.Count; i++)
+        {
+            DestroyView(views[dead[i]]);
+            views.Remove(dead[i]);
+        }
+
+        foreach (var seg in graph.segments.Values)
+        {
+            bool bad = !graph.nodes[seg.nodeA].reachable;
+            SegView v;
+            if (!views.TryGetValue(seg.id, out v))
+            {
+                v = CreateView(seg, bad);
+                views[seg.id] = v;
+            }
+            else
+            {
+                // a road joined or left one of the ends: redo the sidewalks there
+                if (v.degA != graph.nodes[seg.nodeA].segmentIds.Count || v.degB != graph.nodes[seg.nodeB].segmentIds.Count)
+                    RebuildMarks(v, seg);
+                if (v.bad != bad) SetTint(v, seg, bad);
+            }
+        }
+        SyncJunctions();
+    }
+
+    // Sidewalks stop short at a junction (3+ roads) and at a sharp corner, so they never run across the other
+    // road. A smooth continuation keeps the sidewalk running.
+    float WalkInset(RoadNode n, RoadSegment seg)
+    {
+        int deg = n.segmentIds.Count;
+        if (deg < 2) return 0f;
+        float reach = 0f;
+        for (int i = 0; i < deg; i++)
+            reach = Mathf.Max(reach, graph.segments[n.segmentIds[i]].type.FullWidth * 0.5f);
+        if (deg >= 3) return reach;
+        RoadSegment other = graph.segments[n.segmentIds[0] == seg.id ? n.segmentIds[1] : n.segmentIds[0]];
+        float turn = Vector2.Angle(seg.TangentAwayFrom(n.id), -other.TangentAwayFrom(n.id));   // 0 = straight on
+        return turn > 12f ? reach : 0f;
+    }
+
+    void RebuildMarks(SegView v, RoadSegment seg)
+    {
+        RoadNode a = graph.nodes[seg.nodeA], b = graph.nodes[seg.nodeB];
+        v.degA = a.segmentIds.Count;
+        v.degB = b.segmentIds.Count;
+        RoadMeshBuilder.BuildMarks(seg, groundFn, v.marksMesh);
+        RoadMeshBuilder.BuildSidewalk(seg, groundFn, v.walkMesh, WalkInset(a, seg), WalkInset(b, seg));
+    }
+
+    SegView CreateView(RoadSegment seg, bool bad)
+    {
+        var v = new SegView();
+        v.surfaceMesh = new Mesh { name = "Road " + seg.id };
+        v.marksMesh = new Mesh { name = "Road marks " + seg.id };
+        v.walkMesh = new Mesh { name = "Road sidewalk " + seg.id };
+        RoadMeshBuilder.BuildSurface(seg, groundFn, v.surfaceMesh);
+        RebuildMarks(v, seg);
+
+        v.root = new GameObject("Road " + seg.id + " " + seg.type.name);
+        v.root.transform.SetParent(surfaceRoot, false);
+        v.root.AddComponent<MeshFilter>().sharedMesh = v.surfaceMesh;
+        v.surfaceRenderer = v.root.AddComponent<MeshRenderer>();
+        v.surfaceRenderer.shadowCastingMode = ShadowCastingMode.Off;
+
+        v.marks = new GameObject("Road marks " + seg.id);
+        v.marks.transform.SetParent(marksRoot, false);
+        v.marks.AddComponent<MeshFilter>().sharedMesh = v.marksMesh;
+        v.marksRenderer = v.marks.AddComponent<MeshRenderer>();
+        v.marksRenderer.shadowCastingMode = ShadowCastingMode.Off;
+        v.marksRenderer.receiveShadows = false;
+
+        v.walk = new GameObject("Road sidewalk " + seg.id);
+        v.walk.transform.SetParent(surfaceRoot, false);
+        v.walk.AddComponent<MeshFilter>().sharedMesh = v.walkMesh;
+        v.walkRenderer = v.walk.AddComponent<MeshRenderer>();
+        v.walkRenderer.shadowCastingMode = ShadowCastingMode.Off;
+
+        SetTint(v, seg, bad);
+        return v;
+    }
+
+    void SetTint(SegView v, RoadSegment seg, bool bad)
+    {
+        v.bad = bad;
+        v.surfaceRenderer.sharedMaterial = SurfaceMaterial(seg.type, bad);
+        v.marksRenderer.sharedMaterial = bad ? marksBadMaterial : marksMaterial;
+        v.walkRenderer.sharedMaterial = WalkMaterial(bad);
+    }
+
+    void DestroyView(SegView v)
+    {
+        Destroy(v.root);
+        Destroy(v.marks);
+        Destroy(v.walk);
+        Destroy(v.surfaceMesh);
+        Destroy(v.marksMesh);
+        Destroy(v.walkMesh);
+    }
+
+    Material WalkMaterial(bool bad)
+    {
+        if (walkMats == null)
+            walkMats = new[] { NewLit(RoadMeshBuilder.SidewalkColor), NewLit(Color.Lerp(RoadMeshBuilder.SidewalkColor, new Color(0.8f, 0.12f, 0.1f), 0.5f)) };
+        return walkMats[bad ? 1 : 0];
+    }
+
+    Material Mat(Color c)
+    {
+        Material m;
+        if (!litCache.TryGetValue(c, out m)) { m = NewLit(c); litCache[c] = m; }
+        return m;
+    }
+
+    // Round asphalt pads at every corner and junction, plus the junction rules: stop lines and arrows
+    // painted on the road, and 3D stop signs / traffic lights. Rebuilt whenever the road graph changes.
+    void SyncJunctions()
+    {
+        if (junctionVersion == graph.version) return;
+        junctionVersion = graph.version;
+        for (int i = 0; i < junctionObjects.Count; i++) if (junctionObjects[i] != null) Destroy(junctionObjects[i]);
+        for (int i = 0; i < junctionMeshes.Count; i++) if (junctionMeshes[i] != null) Destroy(junctionMeshes[i]);
+        junctionObjects.Clear();
+        junctionMeshes.Clear();
+
+        var pv = new List<Vector3>();
+        var pc = new List<Color>();
+        var pi = new List<int>();
+        var signRoot = new GameObject("Road signs");
+        junctionObjects.Add(signRoot);
+
+        foreach (var node in graph.nodes.Values)
+        {
+            int deg = node.segmentIds.Count;
+            if (deg < 2) continue;
+
+            // asphalt pad, in the surface of the widest road here
+            RoadType widest = null;
+            for (int i = 0; i < deg; i++)
+            {
+                RoadType rt = graph.segments[node.segmentIds[i]].type;
+                if (widest == null || rt.width > widest.width) widest = rt;
+            }
+            var mesh = new Mesh { name = "Road pad " + node.id };
+            RoadMeshBuilder.BuildPad(node.Plan, RoadJunctions.PadRadius(graph, node), groundFn, mesh);
+            junctionMeshes.Add(mesh);
+            var pad = new GameObject("Road pad " + node.id);
+            pad.transform.SetParent(surfaceRoot, false);
+            pad.AddComponent<MeshFilter>().sharedMesh = mesh;
+            var mr = pad.AddComponent<MeshRenderer>();
+            mr.sharedMaterial = SurfaceMaterial(widest, !node.reachable);
+            mr.shadowCastingMode = ShadowCastingMode.Off;
+            junctionObjects.Add(pad);
+
+            if (deg >= 3)
+            {
+                Junction j = RoadJunctions.Analyse(graph, node);
+                if (j == null) continue;
+                RoadJunctions.BuildPaint(j, groundFn, pv, pc, pi);
+                RoadJunctions.BuildSigns(j, groundFn, signRoot.transform, Mat);
+            }
+        }
+
+        if (pv.Count > 0)
+        {
+            var pm = new Mesh { name = "Junction paint" };
+            RoadMeshBuilder.Apply(pm, pv, pc, pi, MeshTopology.Triangles);
+            junctionMeshes.Add(pm);
+            var po = new GameObject("Junction paint");
+            po.transform.SetParent(marksRoot, false);
+            po.AddComponent<MeshFilter>().sharedMesh = pm;
+            var pr = po.AddComponent<MeshRenderer>();
+            pr.sharedMaterial = marksMaterial;
+            pr.shadowCastingMode = ShadowCastingMode.Off;
+            pr.receiveShadows = false;
+            junctionObjects.Add(po);
+        }
+    }
+
+    Material SurfaceMaterial(RoadType t, bool bad)
+    {
+        Material[] m;
+        if (!surfaceMats.TryGetValue(t, out m))
+        {
+            m = new Material[2];
+            m[0] = NewLit(t.surface);
+            m[1] = NewLit(Color.Lerp(t.surface, new Color(0.8f, 0.12f, 0.1f), 0.6f));
+            surfaceMats[t] = m;
+        }
+        return m[bad ? 1 : 0];
+    }
+
+    static Material NewLit(Color color)
+    {
+        Material m;
+        var rp = GraphicsSettings.currentRenderPipeline;
+        if (rp != null && rp.defaultMaterial != null) m = new Material(rp.defaultMaterial);
+        else m = new Material(Shader.Find("Standard"));
+        m.color = color;
+        if (m.HasProperty("_Glossiness")) m.SetFloat("_Glossiness", 0.05f);
+        if (m.HasProperty("_Smoothness")) m.SetFloat("_Smoothness", 0.05f);
+        return m;
+    }
+
+    // ---------- Grid patch and node markers ----------
+
+    // Faint grid lines draped on the terrain, only around the cursor.
+    void UpdateGrid(Vector3 gp)
+    {
+        gridObject.SetActive(showGrid);
+        if (!showGrid) return;
+        float c = building.cellSize;
+        int cx = Mathf.RoundToInt(gp.x / c), cz = Mathf.RoundToInt(gp.z / c);
+        if (cx == gridCX && cz == gridCZ && !gridDirty) return;
+        gridCX = cx;
+        gridCZ = cz;
+        gridDirty = false;
+
+        int R = Mathf.Max(2, gridRadiusCells);
+        int n = R * 2;
+        var H = new float[n + 1, n + 1];
+        for (int j = 0; j <= n; j++)
+            for (int i = 0; i <= n; i++)
+                H[i, j] = Ground((cx - R + i) * c, (cz - R + j) * c);
+
+        gv.Clear(); gc.Clear(); gi.Clear();
+        for (int j = 0; j <= n; j++)           // lines along x
+        {
+            for (int i = 0; i < n; i++)
+            {
+                Color col = GridColor(i + 0.5f - R, j - R, R);
+                AddGridLine(new Vector3((cx - R + i) * c, H[i, j], (cz - R + j) * c),
+                            new Vector3((cx - R + i + 1) * c, H[i + 1, j], (cz - R + j) * c), col);
+            }
+        }
+        for (int i = 0; i <= n; i++)           // lines along z
+        {
+            for (int j = 0; j < n; j++)
+            {
+                Color col = GridColor(i - R, j + 0.5f - R, R);
+                AddGridLine(new Vector3((cx - R + i) * c, H[i, j], (cz - R + j) * c),
+                            new Vector3((cx - R + i) * c, H[i, j + 1], (cz - R + j + 1) * c), col);
+            }
+        }
+        RoadMeshBuilder.Apply(gridMesh, gv, gc, gi, MeshTopology.Lines);
+    }
+
+    static Color GridColor(float dx, float dz, int R)
+    {
+        float d = Mathf.Sqrt(dx * dx + dz * dz) / R;     // fades out towards the edge of the patch
+        return new Color(1f, 1f, 1f, Mathf.Clamp01(1.2f - d) * 0.35f);
+    }
+
+    void AddGridLine(Vector3 p, Vector3 q, Color col)
+    {
+        int s = gv.Count;
+        gv.Add(p); gv.Add(q);
+        gc.Add(col); gc.Add(col);
+        gi.Add(s); gi.Add(s + 1);
+    }
+
+    // Connected (2+ roads) green, dead end (1) orange ring, isolated red. Shown in road mode only.
+    void UpdateNodes()
+    {
+        nodeObject.SetActive(true);
+        float r = markerRadius;
+        if (!nodesDirty && nodeVersion == graph.version && Mathf.Approximately(nodeRadiusBuilt, r)) return;
+        nodesDirty = false;
+        nodeVersion = graph.version;
+        nodeRadiusBuilt = r;
+
+        tv.Clear(); tc.Clear(); ti.Clear();
+        foreach (var node in graph.nodes.Values)
+        {
+            int degree = node.segmentIds.Count;
+            if (degree >= 2)
+                RoadMeshBuilder.AddDisc(tv, tc, ti, node.Plan, r * 0.8f, 0f, new Color(0.25f, 0.9f, 0.4f, 0.95f), groundFn);
+            else if (degree == 1)
+                RoadMeshBuilder.AddDisc(tv, tc, ti, node.Plan, r, r * 0.55f, new Color(1f, 0.6f, 0.1f, 0.95f), groundFn);
+            else
+                RoadMeshBuilder.AddDisc(tv, tc, ti, node.Plan, r * 0.8f, 0f, new Color(1f, 0.25f, 0.2f, 0.95f), groundFn);
+        }
+        RoadMeshBuilder.Apply(nodeMesh, tv, tc, ti, MeshTopology.Triangles);
+    }
+
+    // ---------- Toolbar and text (OnGUI) ----------
+
+    static Vector2 ToVirtual(Vector2 screen)
+    {
+        float s = Screen.height / MenuUI.ScreenH;
+        return new Vector2(screen.x / s, (Screen.height - screen.y) / s);
+    }
+
+    // The road toolbar sits right above the building bar, so the two never overlap.
+    Rect BarRect()
+    {
+        float row1 = (types.Count + 2) * (TypeW + BtnGap) - BtnGap;   // road types + Junctions + Bulldoze
+        float w = row1 + BarPad * 2f;
+        float h = BtnH * 2f + BtnGap + BarPad * 2f;
+        Rect bb = building.BarRect();
+        return new Rect((MenuUI.ScreenW - w) * 0.5f, bb.y - 8f - h, w, h);
+    }
+
+    // The "T Roads" button, just right of the building bar (only while road mode is off).
+    Rect RoadButtonRect()
+    {
+        Rect bb = building.BarRect();
+        return new Rect(bb.xMax + 12f, bb.y + 12f, 170f, 70f);
+    }
+
+    // True when the mouse is over road UI, so BuildingSystem does not treat the click as a map click.
+    public static bool OverUI(Vector2 screenMouse)
+    {
+        RoadSystem r = Instance;
+        if (r == null || r.building == null) return false;
+        Vector2 v = ToVirtual(screenMouse);
+        if (ModeActive) return r.BarRect().Contains(v);
+        return !BuildingSystem.ModeActive && r.RoadButtonRect().Contains(v);
+    }
+
+    void OnGUI()
+    {
+        if (PauseMenu.IsOpen || building == null || graph == null || types.Count == 0) return;
+
+        MenuUI.Begin();
+
+        if (graph.nodes.Count > 0)
+        {
+            string s = "Networks: " + graph.networks + " (" + graph.disconnected + " disconnected)";
+            MenuUI.Hint(new Rect(MenuUI.ScreenW - 480f, 100f, 460f, 40f), s,
+                graph.disconnected > 0 ? new Color(1f, 0.5f, 0.45f) : new Color(1f, 1f, 1f, 0.85f));
+        }
+
+        if (!ModeActive)
+        {
+            if (!BuildingSystem.ModeActive && MenuUI.ToolButton(RoadButtonRect(), "T  Roads", false))
+                SetRoadMode(true);
+            MenuUI.End();
+            return;
+        }
+
+        Rect bar = BarRect();
+        MenuUI.Panel(bar.width, bar.height, bar.center.y);
+
+        // row 1: road types, Junctions, Bulldoze
+        float x = bar.x + BarPad;
+        float y = bar.y + BarPad;
+        for (int i = 0; i < types.Count; i++)
+        {
+            if (MenuUI.ToolButton(new Rect(x, y, TypeW, BtnH), (i + 1) + "  " + types[i].name, cat == Cat.Road && typeIndex == i))
+                PickType(i);
+            x += TypeW + BtnGap;
+        }
+        if (MenuUI.ToolButton(new Rect(x, y, TypeW, BtnH), "Junctions", cat == Cat.Junction)) PickCategory(Cat.Junction);
+        x += TypeW + BtnGap;
+        if (MenuUI.ToolButton(new Rect(x, y, TypeW, BtnH), "Bulldoze", cat == Cat.Bulldoze)) PickCategory(Cat.Bulldoze);
+
+        // row 2: what to pick next (left), grid / undo / redo (right)
+        y += BtnH + BtnGap;
+        x = bar.x + BarPad;
+        if (cat == Cat.Road)
+        {
+            if (MenuUI.ToolButton(new Rect(x, y, ToolW, BtnH), "Straight", shapeChosen && !curvedShape)) PickShape(false);
+            x += ToolW + BtnGap;
+            if (MenuUI.ToolButton(new Rect(x, y, ToolW, BtnH), "Curved", shapeChosen && curvedShape)) PickShape(true);
+        }
+        else if (cat == Cat.Junction)
+        {
+            for (int j = 0; j < junctionNames.Length; j++)
+            {
+                if (MenuUI.ToolButton(new Rect(x, y, ToolW, BtnH), junctionNames[j], junctionPick == j)) junctionPick = j;
+                x += ToolW + BtnGap;
+            }
+        }
+        x = bar.xMax - BarPad - (3 * (ToolW + BtnGap) - BtnGap);
+        if (MenuUI.ToolButton(new Rect(x, y, ToolW, BtnH), "G  Grid", showGrid)) { showGrid = !showGrid; gridDirty = true; }
+        x += ToolW + BtnGap;
+        if (MenuUI.ToolButton(new Rect(x, y, ToolW, BtnH), "Undo", false)) Undo();
+        x += ToolW + BtnGap;
+        if (MenuUI.ToolButton(new Rect(x, y, ToolW, BtnH), "Redo", false)) Redo();
+
+        // hint lines
+        bool drawing = cat == Cat.Road && shapeChosen;
+        float cx = MenuUI.ScreenW * 0.5f;
+        string top;
+        if (drawing || cat == Cat.Bulldoze) top = infoText ?? "";
+        else if (cat == Cat.Road) top = types[typeIndex].name + ": now choose Straight or Curved";
+        else if (cat == Cat.Junction)
+            top = (junctionPick >= 0 && junctionPick < junctionNames.Length ? junctionNames[junctionPick] : "Junctions") + " - coming soon";
+        else top = "Choose a road type, Junctions or Bulldoze";
+        MenuUI.Hint(new Rect(cx - 800f, 20f, 1600f, 40f), top, Color.white);
+        if (drawing)
+        {
+            if (reasonText != null)
+                MenuUI.Hint(new Rect(cx - 800f, 60f, 1600f, 40f), reasonText, new Color(1f, 0.45f, 0.4f));
+            else if (warnText != null)
+                MenuUI.Hint(new Rect(cx - 800f, 60f, 1600f, 40f), warnText, new Color(1f, 0.85f, 0.3f));
+            else if (eval != null && eval.valid)
+                MenuUI.Hint(new Rect(cx - 800f, 60f, 1600f, 40f), "OK - click to place", new Color(0.4f, 1f, 0.55f));
+        }
+
+        string help;
+        if (cat == Cat.Bulldoze)
+            help = "Click any road to remove it    Ctrl+Z undo    Right-click / Esc back";
+        else if (cat == Cat.None)
+            help = "1-" + types.Count + " pick a road type    Esc / T leave road mode";
+        else if (cat == Cat.Junction)
+            help = "Junction pieces will be added later    Right-click / Esc back";
+        else if (!shapeChosen)
+            help = "Pick Straight or Curved (or press Tab)    Right-click / Esc back";
+        else if (stage == 0)
+            help = "Click to start    green ring = connects, yellow = free-floating    Tab Straight / Curved    G grid    Esc back";
+        else if (!curvedShape)
+            help = "Click to place (keeps going from the end)    Right-click / Esc finish";
+        else if (stage == 2)
+            help = "Move to bend, click to confirm    Right-click cancel";
+        else if (bendMode)
+            help = "Click the end point, then move the mouse to bend the road    Right-click cancel";
+        else
+            help = "Click to place a smooth curve (follows the road's direction)    Right-click / Esc finish";
+        MenuUI.Hint(new Rect(cx - 800f, bar.y - 50f, 1600f, 40f), help, new Color(1f, 1f, 1f, 0.85f));
+
+        MenuUI.End();
+    }
+}
+
+===== FILE: Assets\Cityscape\Scripts\RoadTypes.cs =====
+
+using System.Collections.Generic;
+using UnityEngine;
+
+// Road types: ONE data table. To add a road type, add one line to CreateDefaults() below
+// (or edit the list on the RoadSystem component). Keys 1-9 pick the first nine types.
+//
+//   width         total width in metres, median included
+//   lanes         total number of lanes (both directions)
+//   median        width of the central strip in metres (0 = none)
+//   speedLimit    km/h (not used by anything yet; traffic will read it later)
+//   costPerMetre  money per metre of road
+//   minRadius     tightest curve allowed, in metres
+//   surface       colour of the asphalt
+//   marking       what is painted on it
+//   sidewalk      width of the pavement on EACH side, outside the asphalt (0 = none, like a highway)
+public enum RoadMarking { None, DashedCentre, DoubleCentre, LanesAndMedian }
+
+// How a segment is shaped. Only these two exist for now. A roundabout later can be
+// a ring of Curved segments between special nodes (see RoadNodeKind).
+public enum RoadShape { Straight, Curved }
+
+// Reserved for later (roundabouts, special intersections). Everything is Plain for now.
+public enum RoadNodeKind { Plain }
+
+[System.Serializable]
+public class RoadType
+{
+    public string name = "Road";
+    [Tooltip("Total width in metres, median included.")]
+    public float width = 8f;
+    public int lanes = 2;
+    [Tooltip("Central median strip in metres. 0 = none.")]
+    public float median = 0f;
+    [Tooltip("Speed limit in km/h.")]
+    public float speedLimit = 50f;
+    public float costPerMetre = 100f;
+    [Tooltip("Tightest curve this road can take, in metres.")]
+    public float minRadius = 20f;
+    public Color surface = new Color(0.25f, 0.25f, 0.27f);
+    public RoadMarking marking = RoadMarking.None;
+    [Tooltip("Sidewalk width on each side, outside the road width. 0 = no sidewalks.")]
+    public float sidewalk = 0f;
+
+    public RoadType() { }
+
+    public RoadType(string name, float width, int lanes, float median, float speedLimit,
+                    float costPerMetre, float minRadius, Color surface, RoadMarking marking, float sidewalk = 0f)
+    {
+        this.name = name;
+        this.width = width;
+        this.lanes = lanes;
+        this.median = median;
+        this.speedLimit = speedLimit;
+        this.costPerMetre = costPerMetre;
+        this.minRadius = minRadius;
+        this.surface = surface;
+        this.marking = marking;
+        this.sidewalk = sidewalk;
+    }
+
+    public float HalfWidth { get { return width * 0.5f; } }
+
+    // Asphalt plus both sidewalks. Used for overlap and clearance checks.
+    public float FullWidth { get { return width + 2f * sidewalk; } }
+}
+
+public static class RoadTypes
+{
+    public static List<RoadType> CreateDefaults()
+    {
+        return new List<RoadType>
+        {
+            //                 name              width lanes median speed cost  minR  surface colour                          marking                 sidewalk
+            new RoadType("Narrow Lane",       5f,  1, 0f,   30f,  40f,  10f, new Color(0.42f, 0.40f, 0.38f), RoadMarking.None,           1.5f),
+            new RoadType("Two-Lane Street",   8f,  2, 0f,   50f,  90f,  20f, new Color(0.26f, 0.26f, 0.28f), RoadMarking.DashedCentre,   2.5f),
+            new RoadType("Avenue",           20f,  4, 3f,   70f, 260f,  60f, new Color(0.20f, 0.21f, 0.23f), RoadMarking.LanesAndMedian, 3.5f),
+            new RoadType("Highway",          30f,  6, 4f,  120f, 520f, 150f, new Color(0.15f, 0.15f, 0.17f), RoadMarking.LanesAndMedian),
+        };
     }
 }
